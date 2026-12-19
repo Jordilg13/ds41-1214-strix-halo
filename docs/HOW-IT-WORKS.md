@@ -60,4 +60,5 @@ when comparing prompt speeds with engines that run every layer over every token.
 
 The engine changes do not change outputs. Quality is set by the quantization: on a private-text perplexity
 pass UD-IQ1_M scores 3.80 against UD-IQ2_XXS's 3.64 (a multiple-choice set tied at 60.7 %), while UD-IQ1_M
-decodes ~64 % faster here because more of its experts fit the cache.
+decodes ~12 % faster on gufo's bench and roughly 1.6× in our agent replay (one UD-IQ2_XXS run), because
+more of its experts fit the cache.
