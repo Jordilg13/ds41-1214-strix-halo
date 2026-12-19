@@ -19,8 +19,10 @@ container and runs an OpenAI-compatible server.
 | lowest free RAM during the run | 12.2 GiB | 8.5 GiB |
 | output (greedy) | — | **identical**, 36 of 36 responses |
 
-<sub>Measured 2026-12-19 on one Bosgame M5 (Ryzen AI Max+ 395, 128 GB, Linux 7.0, a single QLC NVMe):
-gufo 0.43.0 `b4ffa66` with and without `patches/gufo-0.43.0-ds41.patch` (sha256 `8080ebc7d20e…`), 86 GiB
+<sub>Measured 2026-12-19 on one Bosgame M5 (Ryzen AI Max+ 395, 128 GB, Linux 7.0). **SSD:** a single YMTC PC41Q
+2 TB (QLC NAND, PCIe 4.0 x4, firmware YM11D343), holding both the OS and the weights; it reads expert-sized
+chunks at 3.2-4.3 GB/s and throttles at ~80 °C. Decode depends on this drive, since missed experts are read
+from it while generating. Software: gufo 0.43.0 `b4ffa66` with and without `patches/gufo-0.43.0-ds41.patch` (sha256 `8080ebc7d20e…`), 86 GiB
 expert cache, DSpark and vision on, two runs each in mirrored order. The slowest recipe run beat the fastest
 stock run. The replay is a private session, so this table can't be re-run as is; `./ds41 bench` can (see
 [Performance](#performance)). A 114K-token prompt sampled at T=1 decoded at 26.0 tok/s.</sub>
@@ -72,8 +74,9 @@ for the OS. This is why the box should run little else, and why `./ds41` sizes t
 
 ## Where the time goes
 
-One generated token, measured with a profiler on the agent replay. This was before this patch's decode
-work, at 27.8 tok/s with DSpark on:
+One generated token, measured with a profiler on the agent replay, on the YMTC PC41Q QLC SSD described under
+[Performance](#performance). This was before this patch's decode work, at 27.8 tok/s with DSpark on. The
+SSD-wait row is the one that depends most on the drive: a faster SSD shrinks it, a slower or hotter one grows it.
 
 | part of a token | ms | share |
 |---|---:|---:|
@@ -151,7 +154,7 @@ The average is ~1.95 bits per routed weight. The down projections get the most b
 
 ### Why UD-IQ1_M
 
-All three builds were measured on this box with gufo 0.42. The quality rows and the bench row are back to back;
+All three builds were measured on this box (same YMTC PC41Q QLC SSD) with gufo 0.42. The quality rows and the bench row are back to back;
 the replay rows compare one UD-IQ2_XXS run (with tracing on) against three UD-IQ1_M runs, so treat them as indicative:
 
 | | GSQ-RCO IQ1_M (AtomicChat) | **UD-IQ1_M** | UD-IQ2_XXS |
@@ -201,9 +204,18 @@ tested with this recipe.
 
 ## Performance
 
-All on one box: a Bosgame M5 (Ryzen AI Max+ 395, 128 GB, BIOS UMA 512 MB, Ubuntu 26.04, Linux 7.0) with a
-single **QLC** NVMe (YMTC PC41Q 2 TB, 3.2-4.3 GB/s on expert reads, throttles at ~80 °C). A faster SSD
-should do at least as well. Speeds on this machine drift by up to a third between sessions, so every
+All on one box: a Bosgame M5 (Ryzen AI Max+ 395, 128 GB, BIOS UMA 512 MB, Ubuntu 26.04, Linux 7.0).
+
+| SSD | |
+|---|---|
+| model | YMTC PC41Q 2 TB (`PC41Q-2TB-B`, firmware YM11D343) |
+| NAND / interface | QLC, PCIe 4.0 x4 (16 GT/s) |
+| role | the only drive: OS, weights and the disk prompt cache share it |
+| reads of expert-sized chunks | 3.2-4.3 GB/s, measured |
+| thermals | the controller throttles at ~78-80 °C, dropping reads from ~4.3 to 3.2-3.9 GB/s |
+
+This is a slow drive for this job. A TLC PCIe 4.0 drive (Samsung 990 PRO class) should do at least as
+well, likely better on decode; a second drive was not tested. Speeds on this machine drift by up to a third between sessions, so every
 comparison is back to back, in mirrored order.
 
 ### Real use (agent replay)
@@ -328,7 +340,7 @@ test) and `git` (to build from source). ROCm is **not** needed on the host: the 
 ./ds41 smoke      # 5 checks: model list, text, tool call, image, code
 ```
 
-Measured on the reference box: ~40 min to download at ~110 MB/s, ~3 min to verify checksums, 148 s to load,
+Measured on the reference box (YMTC PC41Q QLC SSD): ~40 min to download at ~110 MB/s, ~3 min to verify checksums, 148 s to load,
 13 GiB free after load.
 
 [docs/HOST-SETUP.md](docs/HOST-SETUP.md) has more detail on each step.

@@ -1,9 +1,11 @@
 # Results
 
 All numbers come from one box: a Bosgame M5 (Ryzen AI Max+ 395, 128 GB LPDDR5X, BIOS UMA 512 MB, GTT
-~122 GiB, Ubuntu 26.04, Linux 7.0) with a single **YMTC PC41Q 2 TB QLC** NVMe. That SSD is slow for this
+~122 GiB, Ubuntu 26.04, Linux 7.0) with a single **YMTC PC41Q 2 TB** NVMe (`PC41Q-2TB-B`, firmware YM11D343;
+QLC NAND, PCIe 4.0 x4) that holds the OS, the weights and the disk prompt cache. That SSD is slow for this
 job (3.2-4.3 GB/s on expert-sized reads, throttling at ~78-80 °C), so a faster drive should do at least
-as well. Benchmarks on this machine drift by up to a third between sessions, so only back-to-back runs
+as well. Decode is the number most tied to the drive, because missed experts are read from it while
+generating; prompt speed and `gufo bench` (whose experts end up cached) depend on it less. Benchmarks on this machine drift by up to a third between sessions, so only back-to-back runs
 are compared.
 
 ## A/B: this recipe vs stock gufo 0.43.0
