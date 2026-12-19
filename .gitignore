@@ -1,0 +1,5 @@
+dist/
+.build/
+*.gguf
+*.part
+ds41.conf

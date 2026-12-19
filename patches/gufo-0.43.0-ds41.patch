@@ -1,0 +1,2304 @@
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
+index 55d47b1..7829667 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ #include "ds41_gemv_tasks.hpp"
+ #include "ds41_v41.h"
+@@ -1955,6 +1956,728 @@ int launch(const void* w, const void* w_up, const void* const* w_table,
+ 
+ }  // namespace
+ 
++/* ds41 (expert repack): the routed experts the streamed store
++ * uploads into its slots and stage rows are rewritten into a kernel layout
++ * ("RP") as they land, and every reader of those tables (these GEMVs and
++ * ds41_v41_routed_f16) reads that layout. DS41_EXPERT_REPACK=0 keeps the GGUF
++ * layout and the production kernels.
++ *
++ * Layout: a matrix of m rows (m % 32 == 0) x nb blocks keeps each 32-row tile
++ * in place ([T * 32 * nb * B, (T + 1) * 32 * nb * B)) and permutes the bytes
++ * inside it into field sections. A field is per (row, block, task t = 32-value
++ * sub-block) or per (row, block) (the fp16 d). Section f starts at
++ * 32 * nb * pre_f and stores [block group g][task t (task fields)][row r]
++ * [Gg * s bytes], G blocks per group (Gg: blocks in group g, fewer for the
++ * last group), s bytes per unit:
++ *   IQ2_XXS 66: P {0, 8, 2, task} (qs word, aux word)       D {64, 2, 4}
++ *   IQ1_S   50: QS {0, 4, 4, task}  QH {32, 2, 4, task}      D {48, 2, 4}
++ *   IQ2_XS  74: QS {0, 8, 2, task}  SC {64, 1, 4, task}      D {72, 2, 4}
++ *   IQ2_S   82: QS {0, 8, 2, task} (qs[4t..], signs[4t..])
++ *               QHSC {64, 2, 4, task} (qh[t], scales[t])     D {80, 2, 4}
++ * A wave of one task reading one group of a field reads 32 rows x Gg * s
++ * contiguous bytes. The decode kernels run wave = task, lane = row: the task's
++ * activations are wave-uniform (scalar loads), so a group of several slots
++ * decodes each block once and runs one FMA chain per slot. The arithmetic is
++ * expert_gemv_kernel's: one slot runs Format<T>::Acc, several slots
++ * Format<T>::Decode + AccDecoded (which gufo keeps bit-identical to Acc; from
++ * 0.43 the IQ2 formats apply the sub-block scale once per dot product), then
++ * the xor-tree task reduction, so every output should equal gufo's kernels
++ * bit for bit. Ported from gufo 0.42 (dec1) to 0.43 (dec2). */
++namespace {
++namespace rp {
++
++struct Field {
++  int pre, s, g;
++  bool task;
++};
++template<int kType>
++struct Spec;
++template<>
++struct Spec<16> {
++  static constexpr int kB = 66, kN = 2;
++  static constexpr Field f[kN] = {{0, 8, 2, true}, {64, 2, 4, false}};
++};
++template<>
++struct Spec<19> {
++  static constexpr int kB = 50, kN = 3;
++  static constexpr Field f[kN] = {
++      {0, 4, 4, true}, {32, 2, 4, true}, {48, 2, 4, false}};
++};
++template<>
++struct Spec<17> {
++  static constexpr int kB = 74, kN = 3;
++  static constexpr Field f[kN] = {
++      {0, 8, 2, true}, {64, 1, 4, true}, {72, 2, 4, false}};
++};
++template<>
++struct Spec<22> {
++  static constexpr int kB = 82, kN = 3;
++  static constexpr Field f[kN] = {
++      {0, 8, 2, true}, {64, 2, 4, true}, {80, 2, 4, false}};
++};
++
++constexpr bool HasLayout(int type) {
++  return type == 16 || type == 19 || type == 17 || type == 22;
++}
++
++/* The types the store repacks: every Layout type, or those listed in
++ * DS41_EXPERT_REPACK_TYPES (comma-separated GGML type ids, e.g. "19,17,22";
++ * a type left out keeps the GGUF layout and gufo's kernels). */
++bool Supported(int type) {
++  static const uint32_t mask = [] {
++    const char* v = std::getenv("DS41_EXPERT_REPACK_TYPES");
++    uint32_t m = 0;
++    if (!v || !*v) {
++      for (int t : {16, 17, 19, 22})
++        m |= 1u << t;
++      return m;
++    }
++    for (const char* p = v; *p;) {
++      char* end = nullptr;
++      const long t = std::strtol(p, &end, 10);
++      if (end == p) {
++        ++p;
++        continue;
++      }
++      if (t >= 0 && t < 32 && HasLayout((int)t))
++        m |= 1u << t;
++      p = end;
++    }
++    return m;
++  }();
++  return type >= 0 && type < 32 && ((mask >> type) & 1u);
++}
++
++/* DS41_EXPERT_REPACK (default 1): the store repacks and the kernels read RP. */
++bool Enabled() {
++  static const bool on = [] {
++    const char* v = std::getenv("DS41_EXPERT_REPACK");
++    return !(v && *v && std::atoi(v) == 0);
++  }();
++  return on;
++}
++/* A launch over a streamed store's tables of a type the store repacks. */
++bool Use(int type, const void* const* w_table) {
++  return w_table && Supported(type) && Enabled();
++}
++
++/* Byte offset, inside a tile, of field fd's unit for (block b, task t, row r).
++ */
++__host__ __device__ constexpr uint32_t Off(Field fd, uint32_t nb, uint32_t b,
++                                           uint32_t t, uint32_t r) {
++  const uint32_t g = b / fd.g;
++  const uint32_t gg = nb - g * fd.g < (uint32_t)fd.g ? nb - g * fd.g : fd.g;
++  return 32u * nb * fd.pre + g * (fd.task ? 8u : 1u) * 32u * fd.g * fd.s +
++         ((fd.task ? t * 32u : 0u) + r) * gg * fd.s + (b % fd.g) * fd.s;
++}
++
++/* Source byte (inside a GGUF block) of byte j of field f's unit for task t. */
++template<int kType>
++__device__ __forceinline__ uint32_t SrcByte(int f, uint32_t t, uint32_t j) {
++  if constexpr (kType == 16)
++    return f == 0 ? 2 + 8 * t + j : j;
++  else if constexpr (kType == 19)
++    return f == 0 ? 2 + 4 * t + j : f == 1 ? 34 + 2 * t + j : j;
++  else if constexpr (kType == 17)
++    return f == 0 ? 2 + 8 * t + j : f == 1 ? 66 + t : j;
++  else
++    return f == 0   ? (j < 4 ? 2 + 4 * t + j : 34 + 4 * t + (j - 4))
++           : f == 1 ? (j == 0 ? 66 + t : 74 + t)
++                    : j;
++}
++
++/* ---- upload: GGUF bytes [within, within + bytes) of consecutive pieces
++ * (piece i at base + i * piece_bytes, base = dst - within) -> RP. One block per
++ * 32-row tile staged in LDS; tiles cut by the range (a read split inside a
++ * piece) write only the bytes whose source the range holds. */
++template<int kType>
++__global__ void __launch_bounds__(256)
++    upload_kernel(const uint8_t* __restrict__ src, uint64_t within,
++                  uint64_t bytes, uint8_t* __restrict__ base, uint32_t nb,
++                  uint64_t tile0) {
++  using S = Spec<kType>;
++  extern __shared__ uint8_t lds[];
++  const uint32_t tile_bytes = 32u * nb * S::kB;
++  const uint64_t vt = (tile0 + blockIdx.x) * (uint64_t)tile_bytes;
++  const uint64_t a = vt > within ? vt : within;
++  const uint64_t e = within + bytes;
++  const uint64_t b = vt + tile_bytes < e ? vt + tile_bytes : e;
++  if (a >= b)
++    return;
++  const bool full = a == vt && b == vt + tile_bytes;
++  const uint8_t* s = src + (vt - within);  // tile start (bytes in [a, b) only)
++  if (full && (reinterpret_cast<uintptr_t>(s) & 3) == 0) {
++    for (uint32_t i = threadIdx.x; i < tile_bytes / 4; i += blockDim.x)
++      reinterpret_cast<uint32_t*>(lds)[i] =
++          reinterpret_cast<const uint32_t*>(s)[i];
++  } else {
++    for (uint32_t i = (uint32_t)(a - vt) + threadIdx.x; i < (uint32_t)(b - vt);
++         i += blockDim.x)
++      lds[i] = s[i];
++  }
++  __syncthreads();
++  uint8_t* out = base + vt;
++  if (full) {
++#pragma unroll
++    for (int f = 0; f < S::kN; ++f) {
++      const Field fd = S::f[f];
++      const uint32_t tasks = fd.task ? 8u : 1u;
++      const uint32_t groups = (nb + fd.g - 1) / fd.g;
++      for (uint32_t i = threadIdx.x; i < groups * tasks * 32u;
++           i += blockDim.x) {
++        const uint32_t g = i / (tasks * 32u), t = (i / 32u) % tasks,
++                       r = i % 32u;
++        const uint32_t gg =
++            nb - g * fd.g < (uint32_t)fd.g ? nb - g * fd.g : fd.g;
++        const uint32_t o = Off(fd, nb, g * fd.g, t, r);
++        uint32_t w[4] = {0, 0, 0, 0};
++        for (uint32_t j = 0; j < gg; ++j)
++          for (int q = 0; q < fd.s; ++q) {
++            const uint32_t blk = g * fd.g + j;
++            const uint32_t v =
++                lds[r * nb * S::kB + blk * S::kB + SrcByte<kType>(f, t, q)];
++            const uint32_t at = j * fd.s + q;
++            w[at / 4] |= v << (8 * (at % 4));
++          }
++        const uint32_t n = gg * fd.s;
++        if (n == 16)
++          *reinterpret_cast<uint4*>(out + o) = make_uint4(w[0], w[1], w[2], w[3]);
++        else if (n == 8)
++          *reinterpret_cast<uint2*>(out + o) = make_uint2(w[0], w[1]);
++        else if (n == 4)
++          *reinterpret_cast<uint32_t*>(out + o) = w[0];
++        else
++          for (uint32_t q = 0; q < n; ++q)
++            out[o + q] = (w[q / 4] >> (8 * (q % 4))) & 0xFFu;
++      }
++    }
++  } else {
++    /* Every destination byte of the tile, mapped back to its source byte. */
++    for (uint32_t o = threadIdx.x; o < tile_bytes; o += blockDim.x) {
++      int f = S::kN - 1;
++      while (f > 0 && o < 32u * nb * (uint32_t)S::f[f].pre)
++        --f;
++      const Field fd = S::f[f];
++      const uint32_t tasks = fd.task ? 8u : 1u;
++      const uint32_t rel = o - 32u * nb * fd.pre;
++      const uint32_t gsz = tasks * 32u * fd.g * fd.s;
++      const uint32_t g = rel / gsz, rg = rel % gsz;
++      const uint32_t gg = nb - g * fd.g < (uint32_t)fd.g ? nb - g * fd.g : fd.g;
++      const uint32_t unit = rg / (gg * fd.s), ub = rg % (gg * fd.s);
++      const uint32_t t = fd.task ? unit / 32u : 0u, r = unit % 32u;
++      const uint32_t blk = g * fd.g + ub / fd.s, q = ub % fd.s;
++      const uint32_t si =
++          r * nb * S::kB + blk * S::kB + SrcByte<kType>(f, t, q);
++      if (vt + si >= a && vt + si < b)
++        out[o] = lds[si];
++    }
++  }
++}
++
++template<int kType>
++int upload(const void* src, uint64_t within, uint64_t bytes, void* dst,
++           uint32_t m, uint32_t k, hipStream_t stream) {
++  if (m % 32 || k % 256 || bytes == 0)
++    return 1;
++  const uint32_t nb = k / 256;
++  const uint64_t tile_bytes = 32ull * nb * Spec<kType>::kB;
++  const uint64_t first = within / tile_bytes;
++  const uint64_t last = (within + bytes - 1) / tile_bytes;
++  upload_kernel<kType>
++      <<<(uint32_t)(last - first + 1), 256, (uint32_t)tile_bytes, stream>>>(
++          static_cast<const uint8_t*>(src), within, bytes,
++          static_cast<uint8_t*>(dst) - within, nb, first);
++  return hipGetLastError() == hipSuccess ? 0 : 1;
++}
++
++/* ---- decode kernels */
++template<Field fd>
++__device__ __forceinline__ void Load4(const uint8_t* tile, uint32_t nb,
++                                      uint32_t b0, uint32_t t, uint32_t r,
++                                      uint32_t* out) {
++  if constexpr (fd.s * fd.g == 16) {
++#pragma unroll
++    for (int h = 0; h < 4 / fd.g; ++h) {
++      const uint4 v = *reinterpret_cast<const uint4*>(
++          tile + Off(fd, nb, b0 + h * fd.g, t, r));
++      out[4 * h] = v.x;
++      out[4 * h + 1] = v.y;
++      out[4 * h + 2] = v.z;
++      out[4 * h + 3] = v.w;
++    }
++  } else if constexpr (fd.s * fd.g == 8) {
++    static_assert(fd.g == 4, "");
++    const uint2 v =
++        *reinterpret_cast<const uint2*>(tile + Off(fd, nb, b0, t, r));
++    out[0] = v.x;
++    out[1] = v.y;
++  } else {
++    static_assert(fd.s * fd.g == 4 && fd.g == 4, "");
++    out[0] = *reinterpret_cast<const uint32_t*>(tile + Off(fd, nb, b0, t, r));
++  }
++}
++template<int s>
++__device__ __forceinline__ uint32_t Unit(const uint32_t* w, int u,
++                                         int half = 0) {
++  if constexpr (s == 8)
++    return w[2 * u + half];
++  else if constexpr (s == 4)
++    return w[u];
++  else if constexpr (s == 2)
++    return (w[u / 2] >> (16 * (u & 1))) & 0xFFFFu;
++  else
++    return (w[0] >> (8 * u)) & 0xFFu;
++}
++template<Field fd>
++__device__ __forceinline__ void Load1(const uint8_t* tile, uint32_t nb,
++                                      uint32_t b, uint32_t t, uint32_t r,
++                                      uint32_t* out) {
++  const uint8_t* p = tile + Off(fd, nb, b, t, r);
++  if constexpr (fd.s == 8) {
++    const uint2 v = *reinterpret_cast<const uint2*>(p);
++    out[0] = v.x;
++    out[1] = v.y;
++  } else if constexpr (fd.s == 4) {
++    out[0] = *reinterpret_cast<const uint32_t*>(p);
++  } else if constexpr (fd.s == 2) {
++    out[0] = *reinterpret_cast<const uint16_t*>(p);
++  } else {
++    out[0] = *p;
++  }
++}
++
++/* Raw words of 4 blocks of one matrix (lane = row r, wave = task t) as
++ * production's Format<T>::Raw. */
++template<int kType>
++struct Quad {
++  using F = Format<kType>;
++  using Sp = Spec<kType>;
++  static constexpr Field f0 = Sp::f[0], f1 = Sp::f[1], fl = Sp::f[Sp::kN - 1];
++  uint32_t a[8];
++  uint32_t b[2];
++  uint32_t d[2];
++  __device__ __forceinline__ void load(const uint8_t* tile, uint32_t nb,
++                                       uint32_t b0, uint32_t t, uint32_t r) {
++    Load4<f0>(tile, nb, b0, t, r, a);
++    if constexpr (Sp::kN == 3)
++      Load4<f1>(tile, nb, b0, t, r, b);
++    Load4<fl>(tile, nb, b0, t, r, d);
++  }
++  __device__ __forceinline__ typename F::Raw raw(int u, uint32_t t) const {
++    typename F::Raw x{};
++    x.d = Unit<2>(d, u);
++    if constexpr (kType == 16) {
++      x.qs = Unit<8>(a, u, 0);
++      x.aux = Unit<8>(a, u, 1);
++    } else if constexpr (kType == 19) {
++      x.qs = Unit<4>(a, u);
++      x.qh = Unit<2>(b, u);
++    } else if constexpr (kType == 17) {
++      x.s0 = Unit<8>(a, u, 0);
++      x.s1 = Unit<8>(a, u, 1);
++      x.sc = Unit<1>(b, u) << (8 * (t & 1));
++    } else {
++      x.qs = Unit<8>(a, u, 0);
++      x.signs = Unit<8>(a, u, 1);
++      const uint32_t qhsc = Unit<2>(b, u);
++      x.qh = (qhsc & 0xFFu) << (8 * (t & 1));
++      x.sc = (qhsc >> 8) << (8 * (t & 1));
++    }
++    return x;
++  }
++  static __device__ __forceinline__ typename F::Raw raw1(const uint8_t* tile,
++                                                         uint32_t nb,
++                                                         uint32_t blk,
++                                                         uint32_t t,
++                                                         uint32_t r) {
++    typename F::Raw x{};
++    uint32_t a1[2] = {}, b1[1] = {}, d1[1] = {};
++    Load1<f0>(tile, nb, blk, t, r, a1);
++    if constexpr (Sp::kN == 3)
++      Load1<f1>(tile, nb, blk, t, r, b1);
++    Load1<fl>(tile, nb, blk, t, r, d1);
++    x.d = d1[0];
++    if constexpr (kType == 16) {
++      x.qs = a1[0];
++      x.aux = a1[1];
++    } else if constexpr (kType == 19) {
++      x.qs = a1[0];
++      x.qh = b1[0];
++    } else if constexpr (kType == 17) {
++      x.s0 = a1[0];
++      x.s1 = a1[1];
++      x.sc = b1[0] << (8 * (t & 1));
++    } else {
++      x.qs = a1[0];
++      x.signs = a1[1];
++      x.qh = (b1[0] & 0xFFu) << (8 * (t & 1));
++      x.sc = (b1[0] >> 8) << (8 * (t & 1));
++    }
++    return x;
++  }
++};
++
++/* One slot: gufo's streaming accumulate (expert_gemv_kernel's F::Acc). */
++template<int kType>
++__device__ __forceinline__ float Acc1(float acc,
++                                      const typename Format<kType>::Raw& r,
++                                      int t, const float* xb,
++                                      const uint32_t* grid, const Iq2Tab& tab) {
++  return Format<kType>::Acc(acc, r, t, xb, grid, tab);
++}
++/* Several slots: one decode, gufo's AccDecoded per slot. */
++template<int kType>
++__device__ __forceinline__ float AccDec(
++    float acc, const typename Format<kType>::Decoded& d, int t,
++    const float* xb) {
++  return Format<kType>::AccDecoded(acc, d, t, xb);
++}
++
++/* Block (row tiles kR x 32, plan group or slot), wave = task, lane = row.
++ * kIds: blockIdx.y is a slot of `plan` (the ungrouped ids). kFence: a
++ * scheduling fence after each block (no spills, measured faster everywhere
++ * but IQ1_S down multis). U blocks per batch (a multiple of 4). */
++template<int kType, int U, bool kSwiGLU, int kCols, bool kIds, bool kFence,
++         int kR>
++__global__ void __launch_bounds__(kWave* kWaves)
++    rp_kernel(const uint8_t* const* __restrict__ w_table,
++              const uint8_t* const* __restrict__ w_up_table,
++              const float* __restrict__ route_w, float limit,
++              const float* __restrict__ x, float* __restrict__ y, uint32_t m,
++              uint32_t k, const int32_t* __restrict__ plan, uint32_t x_slot,
++              uint32_t slots_per_x, int zero_dropped) {
++  using F = Format<kType>;
++  using Q = Quad<kType>;
++  static_assert(U % 4 == 0, "");
++  constexpr int kMats = kSwiGLU ? 2 : 1;
++  constexpr int kRedCols = kCols < 4 ? kCols : 4;
++  constexpr uint32_t kRows = 32 * kR;
++  __shared__ union {
++    struct {
++      uint32_t grid[F::kIq1Grid ? NGRID_IQ1S : 1];
++      uint32_t iq2_words[F::kIq2Words ? F::kIq2Words : 1];
++      uint8_t iq2_signs[F::kIq2Words ? 128 : 1];
++    } tab;
++    float red[kWaves / 2][kR][kMats][kRedCols][kWave];
++  } smem;
++  int32_t id, count;
++  const int32_t* g = nullptr;
++  if constexpr (kIds) {
++    id = plan[blockIdx.y];
++    count = 1;
++    if (id < 0) {
++      if (zero_dropped && id != kSkipSlot)
++        for (uint32_t r = threadIdx.x; r < kRows; r += blockDim.x)
++          if (blockIdx.x * kRows + r < m)
++            y[(uint64_t)blockIdx.y * m + blockIdx.x * kRows + r] = 0.0f;
++      return;
++    }
++  } else {
++    if ((int32_t)blockIdx.y >= plan[0])
++      return;
++    g = plan + 1 + blockIdx.y * kPlanGroup;
++    id = g[0];
++    count = g[1] < kCols ? g[1] : kCols;
++    if (id < 0) {
++      if (zero_dropped)
++        for (int c = 0; c < count; ++c)
++          for (uint32_t r = threadIdx.x; r < kRows; r += blockDim.x)
++            if (blockIdx.x * kRows + r < m)
++              y[(uint64_t)g[2 + c] * m + blockIdx.x * kRows + r] = 0.0f;
++      return;
++    }
++  }
++  auto slot_of = [&](int c) -> int32_t {
++    if constexpr (kIds)
++      return (int32_t)blockIdx.y;
++    else
++      return g[2 + c];
++  };
++  if constexpr (F::kIq1Grid) {
++    for (uint32_t i = threadIdx.x; i < NGRID_IQ1S; i += blockDim.x)
++      smem.tab.grid[i] = iq1s_grid_gpu[i];
++    __syncthreads();
++  }
++  if constexpr (F::kIq2Words) {
++    StageIq2<kType>(smem.tab.iq2_words, smem.tab.iq2_signs);
++    __syncthreads();
++  }
++  const Iq2Tab tab{smem.tab.iq2_words, smem.tab.iq2_signs};
++  const uint32_t* grid = smem.tab.grid;
++  const uint32_t lane = threadIdx.x % kWave;
++  const uint32_t t = __builtin_amdgcn_readfirstlane(threadIdx.x / kWave);
++  const uint32_t nb = k / 256;
++  const uint64_t tile_bytes = (uint64_t)32 * nb * Spec<kType>::kB;
++  const uint32_t tiles = m / 32;
++  const uint8_t* tile[kR];
++  const uint8_t* tile_up[kR];
++  bool live[kR];
++#pragma unroll
++  for (int i = 0; i < kR; ++i) {
++    const uint32_t ti = blockIdx.x * kR + i;
++    live[i] = ti < tiles;
++    const uint32_t tc = live[i] ? ti : tiles - 1;
++    tile[i] = table_row(w_table, id) + tc * tile_bytes;
++    tile_up[i] =
++        kSwiGLU ? table_row(w_up_table, id) + tc * tile_bytes : nullptr;
++  }
++  const float* xt = x + 32 * t;
++  uint32_t x_off[kCols];
++#pragma unroll
++  for (int c = 0; c < kCols; ++c)
++    x_off[c] = (uint32_t)((c < count ? slot_of(c) : 0) / slots_per_x) * x_slot;
++  float acc[kR][kCols] = {};
++  float acc_up[kR][kCols] = {};
++  const uint32_t full = nb / U * U;
++  auto run = [&]<bool kSingle>() {
++    auto block = [&](int i, const typename F::Raw& r,
++                     const typename F::Raw& ru, uint32_t blk) {
++      const float* xb = xt + blk * 256;
++      if constexpr (kSingle) {
++        acc[i][0] = Acc1<kType>(acc[i][0], r, t, xb + x_off[0], grid, tab);
++        if constexpr (kSwiGLU)
++          acc_up[i][0] =
++              Acc1<kType>(acc_up[i][0], ru, t, xb + x_off[0], grid, tab);
++      } else {
++        const typename F::Decoded d = F::Decode(r, t, grid, tab);
++#pragma unroll
++        for (int c = 0; c < kCols; ++c) {
++          if (c >= count)
++            break;
++          acc[i][c] = AccDec<kType>(acc[i][c], d, t, xb + x_off[c]);
++        }
++        if constexpr (kSwiGLU) {
++          const typename F::Decoded du = F::Decode(ru, t, grid, tab);
++#pragma unroll
++          for (int c = 0; c < kCols; ++c) {
++            if (c >= count)
++              break;
++            acc_up[i][c] = AccDec<kType>(acc_up[i][c], du, t, xb + x_off[c]);
++          }
++        }
++      }
++    };
++    for (uint32_t b0 = 0; b0 < full; b0 += U) {
++      Q q[kR][U / 4], qu[kR][kSwiGLU ? U / 4 : 1];
++#pragma unroll
++      for (int i = 0; i < kR; ++i)
++#pragma unroll
++        for (int h = 0; h < U / 4; ++h) {
++          q[i][h].load(tile[i], nb, b0 + 4 * h, t, lane);
++          if constexpr (kSwiGLU)
++            qu[i][h].load(tile_up[i], nb, b0 + 4 * h, t, lane);
++        }
++#pragma unroll
++      for (int u = 0; u < U; ++u) {
++#pragma unroll
++        for (int i = 0; i < kR; ++i) {
++          const typename F::Raw r = q[i][u / 4].raw(u % 4, t);
++          typename F::Raw ru{};
++          if constexpr (kSwiGLU)
++            ru = qu[i][u / 4].raw(u % 4, t);
++          block(i, r, ru, b0 + u);
++        }
++        if constexpr (kFence)
++          __builtin_amdgcn_sched_barrier(0);
++      }
++    }
++    for (uint32_t blk = full; blk < nb; ++blk) {
++#pragma unroll
++      for (int i = 0; i < kR; ++i) {
++        const typename F::Raw r = Q::raw1(tile[i], nb, blk, t, lane);
++        typename F::Raw ru{};
++        if constexpr (kSwiGLU)
++          ru = Q::raw1(tile_up[i], nb, blk, t, lane);
++        block(i, r, ru, blk);
++      }
++    }
++  };
++  if (count == 1)
++    run.template operator()<true>();
++  else
++    run.template operator()<false>();
++  /* xor-tree over the 8 task waves (partner 4, then 2, then 1): the shuffle
++   * order of expert_gemv_kernel. */
++  __syncthreads();
++  for (int c0 = 0; c0 < kCols; c0 += kRedCols) {
++    if (c0 >= count)
++      break;
++#pragma unroll
++    for (int offset = kWaves / 2; offset > 0; offset >>= 1) {
++      if (t >= (uint32_t)offset && t < 2u * offset) {
++#pragma unroll
++        for (int i = 0; i < kR; ++i)
++#pragma unroll
++          for (int j = 0; j < kRedCols; ++j) {
++            if (c0 + j < kCols) {
++              smem.red[t - offset][i][0][j][lane] = acc[i][c0 + j];
++              if constexpr (kSwiGLU)
++                smem.red[t - offset][i][1][j][lane] = acc_up[i][c0 + j];
++            }
++          }
++      }
++      __syncthreads();
++      if (t < (uint32_t)offset) {
++#pragma unroll
++        for (int i = 0; i < kR; ++i)
++#pragma unroll
++          for (int j = 0; j < kRedCols; ++j) {
++            if (c0 + j < kCols) {
++              acc[i][c0 + j] += smem.red[t][i][0][j][lane];
++              if constexpr (kSwiGLU)
++                acc_up[i][c0 + j] += smem.red[t][i][1][j][lane];
++            }
++          }
++      }
++      __syncthreads();
++    }
++  }
++  if (t != 0)
++    return;
++#pragma unroll
++  for (int i = 0; i < kR; ++i) {
++    if (!live[i])
++      continue;
++    const uint32_t row = (blockIdx.x * kR + i) * 32 + lane;
++#pragma unroll
++    for (int c = 0; c < kCols; ++c) {
++      if (c >= count)
++        break;
++      const int32_t slot = slot_of(c);
++      float* yr = y + (uint64_t)slot * m;
++      if constexpr (kSwiGLU) {
++        float gv = acc[i][c];
++        float uv = acc_up[i][c];
++        if (limit > 0.0f) {
++          uv = fminf(fmaxf(uv, -limit), limit);
++          gv = fminf(gv, limit);
++        }
++        const float h = gv / (1.0f + expf(-gv)) * uv;
++        yr[row] = route_w ? route_w[slot] * h : h;
++      } else {
++        yr[row] = acc[i][c];
++      }
++    }
++  }
++}
++
++template<int kType, bool kSwiGLU, bool kIds, int kCols, bool kFence, int kR>
++int launch_cols(const void* const* w_table, const void* const* w_up_table,
++                const float* route_w, float limit, const int32_t* plan,
++                uint32_t grid_y, const float* x, uint32_t x_slot,
++                uint32_t slots_per_x, float* y, uint32_t m, uint32_t k,
++                int zero_dropped) {
++  const dim3 blocks((m / 32 + kR - 1) / kR, grid_y);
++  rp_kernel<kType, 4, kSwiGLU, kCols, kIds, kFence, kR>
++      <<<blocks, kWave * kWaves>>>(
++          reinterpret_cast<const uint8_t* const*>(w_table),
++          reinterpret_cast<const uint8_t* const*>(w_up_table), route_w, limit,
++          x, y, m, k, plan, x_slot, slots_per_x, zero_dropped);
++  const hipError_t err = hipGetLastError();
++  if (err == hipSuccess)
++    return 0;
++  fprintf(stderr, "ds41: repacked expert gemv launch failed: %s\n",
++          hipGetErrorString(err));
++  return 1;
++}
++
++/* Configs measured in the ds41-strix-halo kernel bench:
++ * fenced, one row tile per block, U = 4, except the IQ1_S down's multi-slot
++ * groups: two tiles per block, no fence. */
++template<int kType, bool kSwiGLU, bool kIds>
++int launch(const void* const* w_table, const void* const* w_up_table,
++           const float* route_w, float limit, const int32_t* plan,
++           uint32_t grid_y, uint32_t cols, const float* x, uint32_t x_slot,
++           uint32_t slots_per_x, float* y, uint32_t m, uint32_t k,
++           int zero_dropped) {
++  if (m % 32 || k % 256)
++    return 1;
++  constexpr bool kDownIq1 = !kSwiGLU && kType == 19;
++#define RPC(C)                                                               \
++  do {                                                                       \
++    if constexpr (C == 1 || !kDownIq1)                                       \
++      return launch_cols<kType, kSwiGLU, kIds, C, true, 1>(                  \
++          w_table, w_up_table, route_w, limit, plan, grid_y, x, x_slot,      \
++          slots_per_x, y, m, k, zero_dropped);                               \
++    else                                                                     \
++      return launch_cols<kType, kSwiGLU, kIds, C, false, 2>(                 \
++          w_table, w_up_table, route_w, limit, plan, grid_y, x, x_slot,      \
++          slots_per_x, y, m, k, zero_dropped);                               \
++  } while (0)
++  if constexpr (kIds) {
++    RPC(1);
++  } else {
++    if (cols <= 1)
++      RPC(1);
++    if (cols <= 2)
++      RPC(2);
++    if (cols <= 4)
++      RPC(4);
++    if (cols <= 6)
++      RPC(6);
++    if (cols <= 8)
++      RPC(8);
++    RPC(16);
++  }
++#undef RPC
++}
++
++template<bool kSwiGLU, bool kIds>
++int entry(int type, const void* const* w_table, const void* const* w_up_table,
++          const float* route_w, float limit, const int32_t* plan,
++          uint32_t grid_y, uint32_t cols, const float* x, uint32_t x_slot,
++          uint32_t slots_per_x, float* y, uint32_t m, uint32_t k,
++          int zero_dropped) {
++  switch (type) {
++    case 16:
++      return launch<16, kSwiGLU, kIds>(w_table, w_up_table, route_w, limit,
++                                       plan, grid_y, cols, x, x_slot,
++                                       slots_per_x, y, m, k, zero_dropped);
++    case 19:
++      return launch<19, kSwiGLU, kIds>(w_table, w_up_table, route_w, limit,
++                                       plan, grid_y, cols, x, x_slot,
++                                       slots_per_x, y, m, k, zero_dropped);
++    case 17:
++      return launch<17, kSwiGLU, kIds>(w_table, w_up_table, route_w, limit,
++                                       plan, grid_y, cols, x, x_slot,
++                                       slots_per_x, y, m, k, zero_dropped);
++    case 22:
++      return launch<22, kSwiGLU, kIds>(w_table, w_up_table, route_w, limit,
++                                       plan, grid_y, cols, x, x_slot,
++                                       slots_per_x, y, m, k, zero_dropped);
++  }
++  return 1;
++}
++
++}  // namespace rp
++}  // namespace
++
++extern "C" int ds41_v41_expert_repack(void) {
++  return rp::Enabled() ? 1 : 0;
++}
++
++extern "C" int ds41_v41_expert_repack_type(int type) {
++  return rp::Supported(type) ? 1 : 0;
++}
++
++extern "C" int ds41_v41_expert_upload(int type, uint32_t m, uint32_t k,
++                                      const void* src, uint64_t within,
++                                      uint64_t bytes, void* dst,
++                                      hipStream_t stream) {
++  switch (type) {
++    case 16:
++      return rp::upload<16>(src, within, bytes, dst, m, k, stream);
++    case 19:
++      return rp::upload<19>(src, within, bytes, dst, m, k, stream);
++    case 17:
++      return rp::upload<17>(src, within, bytes, dst, m, k, stream);
++    case 22:
++      return rp::upload<22>(src, within, bytes, dst, m, k, stream);
++  }
++  return 1;
++}
++
++
+ namespace {
+ 
+ int dispatch(int type, const void* w, const void* w_up,
+@@ -2021,6 +2744,16 @@ extern "C" int ds41_v41_gemv_experts(int type, const void* w,
+                                      float* y, uint32_t m, uint32_t k,
+                                      const void* const* w_table,
+                                      int zero_dropped) {
++  if (rp::Use(type, w_table)) {
++    if (!ids || slots == 0 || slots_per_x == 0 || m == 0 || k % 256 != 0)
++      return 1;
++    const int rc = rp::entry<false, true>(type, w_table, nullptr, nullptr,
++                                          0.0f, ids, slots, 1, x, x_slot,
++                                          slots_per_x, y, m, k, zero_dropped);
++    if (rc == 0)
++      ds41_v41_bridge(slots * expert_bytes);
++    return rc;
++  }
+   const int rc =
+       dispatch(type, w, nullptr, w_table, nullptr, nullptr, 0.0f, expert_bytes,
+                ids, slots, x, x_slot, slots_per_x, y, m, k, zero_dropped);
+@@ -2037,6 +2770,16 @@ extern "C" int ds41_v41_gemv_experts_swiglu(
+     const void* const* w_up_table, int zero_dropped) {
+   if (!gate || !up)
+     return 1;
++  if (rp::Use(type, w_table) && w_up_table) {
++    if (!ids || slots == 0 || slots_per_x == 0 || m == 0 || k % 256 != 0)
++      return 1;
++    const int rc = rp::entry<true, true>(type, w_table, w_up_table, route_w,
++                                         limit, ids, slots, 1, x, x_slot,
++                                         slots_per_x, y, m, k, zero_dropped);
++    if (rc == 0)
++      ds41_v41_bridge(2 * slots * expert_bytes);
++    return rc;
++  }
+   const int rc = dispatch(type, gate, up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped);
+@@ -2068,6 +2811,15 @@ int grouped_impl(int type, const void* w, const void* w_up,
+   if (!plan || slots == 0 || slots > DS41_V41_EXPERT_PLAN_SLOTS || cols == 0 ||
+       cols > kPlanCols || slots_per_x == 0 || m == 0 || k % 256 != 0)
+     return 1;
++  /* ds41: a streamed store's repacked tables run the RP kernels for
++   * every group (single-slot groups included, no peel). */
++  if (rp::Use(type, w_table) && (!w_up || w_up_table))
++    return w_up ? rp::entry<true, false>(type, w_table, w_up_table, route_w,
++                                         limit, plan, slots, cols, x, x_slot,
++                                         slots_per_x, y, m, k, zero_dropped)
++                : rp::entry<false, false>(type, w_table, nullptr, nullptr,
++                                          0.0f, plan, slots, cols, x, x_slot,
++                                          slots_per_x, y, m, k, zero_dropped);
+   /* Wide (> 8 rows) runs peel single-slot experts onto the coalesced ungrouped
+    * kernel so only count >= 2 groups run grouped. Narrower widths (<= 8 rows)
+    * stay in a single launch. */
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+index a13332a..ab5ce81 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+@@ -12,6 +12,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ #include "ds41_gemv_tasks.hpp"
+ #include "ds41_v41.h"
+@@ -607,7 +608,230 @@ __global__ void __launch_bounds__(kWave* kWaves)
+   }
+ }
+ 
+-/* Slice results and per-tile counters of split_gemv_kernel: every launch
++/* Plain and paired Q6_K rows from 2 to 6 tokens (ds41, Q6_K bench
++ * "ss2"). split_gemv_kernel's work split, decode, FMA chains and reduction,
++ * so every row and token matches it bit for bit, but its weight loads touch
++ * 32 rows per instruction. Here the workgroup first copies block blk of its
++ * 32 rows into LDS with contiguous loads: 13 sixteen-byte chunks per row,
++ * consecutive lanes on consecutive chunks (2.3 rows per wave instruction),
++ * plus the row's FP16 d (wave 0, its own register). Rows sit 16-byte aligned
++ * at a 240-byte pitch, so the 16-byte LDS reads of 32 rows are conflict-free;
++ * double-buffered, one barrier per block, the next block's global loads
++ * issued after this block's LDS reads. Activations come in chunks of 8
++ * values for all tokens at once (one scalar-load batch, one wait per chunk);
++ * kPrefetchX loads the next chunk before this chunk's FMAs. */
++template<int S, int kCols, bool kPrefetchX>
++__global__ void __launch_bounds__(kWave* kWaves)
++    staged_q6k_gemv_kernel(const uint8_t* __restrict__ w,
++                           const float* __restrict__ x, uint64_t x_stride,
++                           float* __restrict__ y, uint32_t y_stride,
++                           uint32_t m, uint32_t k, uint32_t rows_per_x,
++                           const uint8_t* __restrict__ w2,
++                           float* __restrict__ y2, uint32_t m1, uint32_t n,
++                           float* __restrict__ part,
++                           uint32_t* __restrict__ counter) {
++  constexpr int P = 240;          // LDS row pitch
++  constexpr int kChunks = 13;     // 16-byte chunks per row (bytes 0 .. 207)
++  constexpr int XC = 8;           // activations per chunk
++  constexpr int kNC = XC / 4;     // float4 per chunk
++  constexpr int kNH = 32 / XC;    // chunks per task
++  __shared__ __attribute__((aligned(16))) uint8_t buf[2][kWave * P];
++  __shared__ float red[kWaves / 2][kCols][kWave];
++  const int tid = threadIdx.x;
++  const int lane = tid % kWave;
++  const int t = __builtin_amdgcn_readfirstlane(tid / kWave);
++  const uint32_t tile = blockIdx.x / S;
++  const uint32_t slice = blockIdx.x % S;
++  const uint32_t row0 = tile * kWave;
++  const uint32_t bpr = k / 256;
++  // m1 is a multiple of 32, so a workgroup's rows come from one matrix.
++  const bool second = row0 >= m1;
++  const uint8_t* wm = second ? w2 : w;
++  const uint32_t mr0 = second ? row0 - m1 : row0;
++  const uint32_t mlast = (second ? m - m1 : m1) - 1;  // last row of matrix
++  // rows_per_x is m or a multiple of 32, so a workgroup shares its x row.
++  const float* xr = x + (uint64_t)(row0 / rows_per_x) * k;
++  // loader: chunk tid and tid + 256 of the 32 x 13 grid; wave 0 the d's
++  const int c0 = tid, c1 = tid + kWave * kWaves;
++  const bool act1 = c1 < kWave * kChunks;
++  const bool isd = tid < kWave;
++  const uint8_t* src0 =
++      wm + (uint64_t)min(mr0 + c0 / kChunks, mlast) * bpr * 210 +
++      16 * (c0 % kChunks);
++  const uint8_t* src1 =
++      wm + (uint64_t)min(mr0 + (act1 ? c1 : 0) / kChunks, mlast) * bpr * 210 +
++      16 * ((act1 ? c1 : 0) % kChunks);
++  const uint8_t* srcd =
++      wm + (uint64_t)min(mr0 + (uint32_t)lane, mlast) * bpr * 210 + 208;
++  const int dst0 = (c0 / kChunks) * P + 16 * (c0 % kChunks);
++  const int dst1 = act1 ? (c1 / kChunks) * P + 16 * (c1 % kChunks) : 0;
++  const int dstd = lane * P + 208;
++  uint4 st0, st1;
++  uint32_t sd = 0;
++  auto load = [&](uint32_t blk) {
++    const uint64_t o = (uint64_t)blk * 210;
++    st0 = *reinterpret_cast<const uint4*>(src0 + o);
++    if (act1)
++      st1 = *reinterpret_cast<const uint4*>(src1 + o);
++    if (isd)
++      sd = *reinterpret_cast<const uint16_t*>(srcd + o);
++  };
++  auto store = [&](int b) {
++    *reinterpret_cast<uint4*>(&buf[b][dst0]) = st0;
++    if (act1)
++      *reinterpret_cast<uint4*>(&buf[b][dst1]) = st1;
++    if (isd)
++      *reinterpret_cast<uint16_t*>(&buf[b][dstd]) = (uint16_t)sd;
++  };
++  float acc[kCols] = {};
++  if (slice < bpr) {
++    load(slice);
++    store(0);
++  }
++  __syncthreads();
++  const int p = t >> 1, rr = t & 1, nn = p >> 1, hh = p & 1;
++  const int xoff = OffsetQ6K32(t);
++  int b = 0;
++  for (uint32_t blk = slice; blk < bpr; blk += S, b ^= 1) {
++    const uint8_t* blkp = &buf[b][lane * P];
++    RawQ6K32 raw;
++    raw.a = *reinterpret_cast<const uint4*>(blkp + 64 * nn + 16 * hh);
++    raw.b = *reinterpret_cast<const uint4*>(blkp + 64 * nn + 32 + 16 * hh);
++    raw.h = *reinterpret_cast<const uint4*>(blkp + 128 + 32 * nn + 16 * hh);
++    raw.d = Half(blkp + 208);
++    const auto* sc = reinterpret_cast<const std::int8_t*>(blkp + 192) + 8 * nn +
++                     hh + 4 * rr;
++    raw.s0 = sc[0];
++    raw.s1 = sc[2];
++    const bool more = blk + S < bpr;
++    if (more)
++      load(blk + S);
++    float wv[32];
++    DecodeQ6K32(raw, t, wv);
++    const float* xb = xr + blk * 256 + xoff;
++    // chunk h covers wv[XC h .. +XC): activations xb[XC h] (first 16) or
++    // xb[32 + XC h - 16] (second 16)
++    auto xaddr = [&](int h) { return XC * h < 16 ? XC * h : 16 + XC * h; };
++    float4 xs[2][kCols][kNC];
++    auto xload = [&](int h, int slot) {
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        if (kCols == 1 || c < (int)n)
++#pragma unroll
++          for (int j = 0; j < kNC; ++j)
++            xs[slot][c][j] = *reinterpret_cast<const float4*>(
++                xb + c * x_stride + xaddr(h) + 4 * j);
++    };
++    if constexpr (kPrefetchX)
++      xload(0, 0);
++#pragma unroll
++    for (int h = 0; h < kNH; ++h) {
++      const int slot = kPrefetchX ? (h & 1) : 0;
++      if constexpr (kPrefetchX) {
++        if (h + 1 < kNH)
++          xload(h + 1, slot ^ 1);
++      } else {
++        xload(h, 0);
++      }
++#pragma unroll
++      for (int c = 0; c < kCols; ++c) {
++        if (kCols > 1 && c >= (int)n)
++          continue;
++#pragma unroll
++        for (int j = 0; j < kNC; ++j) {
++          const float4 f = xs[slot][c][j];
++          const int i = XC * h + 4 * j;
++          acc[c] = __builtin_fmaf(wv[i], f.x, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 1], f.y, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 2], f.z, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 3], f.w, acc[c]);
++        }
++      }
++    }
++    if (more)
++      store(b ^ 1);
++    __syncthreads();
++  }
++  /* Xor tree over the tasks: partner offset 4, then 2, then 1. */
++#pragma unroll
++  for (int off = kWaves / 2; off > 0; off >>= 1) {
++    if (t >= off && t < 2 * off)
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        red[t - off][c][lane] = acc[c];
++    __syncthreads();
++    if (t < off)
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        acc[c] += red[t][c][lane];
++    __syncthreads();
++  }
++  if (t != 0)
++    return;
++  const bool valid = row0 + lane < m;  // part rows are exactly m apart
++#pragma unroll
++  for (int c = 0; c < kCols; ++c)
++    if (c < (int)n && valid)
++      part[((uint64_t)slice * kCols + c) * m + row0 + lane] = acc[c];
++  __threadfence();
++  uint32_t done = 0;
++  if (lane == 0)
++    done = atomicAdd(&counter[tile], 1u);
++  if (__shfl(done, 0, kWave) != S - 1)
++    return;
++  __threadfence();
++  if (lane == 0)
++    counter[tile] = 0;  // ready for the next launch
++  if (!valid)
++    return;
++#pragma unroll
++  for (int c = 0; c < kCols; ++c) {
++    if (c >= (int)n)
++      break;
++    float total = 0.0f;
++#pragma unroll
++    for (int s = 0; s < S; ++s) {
++      const float v = __hip_atomic_load(
++          &part[((uint64_t)s * kCols + c) * m + row0 + lane], __ATOMIC_RELAXED,
++          __HIP_MEMORY_SCOPE_AGENT);
++      total = s ? total + v : v;
++    }
++    if (second)
++      y2[(uint64_t)c * (m - m1) + row0 + lane - m1] = total;
++    else
++      y[(uint64_t)c * y_stride + row0 + lane] = total;
++  }
++}
++
++/* Whether a plain or paired Q6_K launch of kCols tokens (2..6) takes
++ * staged_q6k_gemv_kernel, per the lab bench over the six V4.1 Q6_K shapes
++ * (ds41-strix-halo Q6_K bench; ms/cycle 23.8 -> 22.8
++ * for Q6_K): kCols 2 and 6 without the activation prefetch, kCols 4 with it.
++ * The lane/split layouts stay at 1 token, at kCols 8 and 16, for the 25600 x
++ * 6144 engram projection at kCols 2 (lane 2.7 % faster) and for grouped rows
++ * (wo_a, rows_per_x < m) at kCols 6 (split within 1 %). DS41_GEMV_SS2=0
++ * restores the lane/split dispatch for every launch. */
++bool staged_q6k(uint32_t m, uint32_t k, uint32_t rows_per_x, int cols) {
++  static const bool enabled = [] {
++    const char* v = std::getenv("DS41_GEMV_SS2");
++    return !(v && v[0] == '0' && v[1] == '\0');
++  }();
++  if (!enabled)
++    return false;
++  switch (cols) {
++    case 2:
++      return !(m == 25600 && k == 6144);
++    case 4:
++      return true;
++    case 6:
++      return rows_per_x >= m;
++    default:
++      return false;
++  }
++}
++
++/* Slice results and per-tile counters of split_gemv_kernel and
++ * staged_q6k_gemv_kernel: every launch
+  * runs on the null stream, so one buffer serves them in turn. 64 MiB holds
+  * the 129,280-row output head's 8 slices for 16 tokens (DSpark verification),
+  * which took 43-47% less time than the lane layout there. */
+@@ -653,6 +877,25 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
+   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
+   const uint32_t blocks = (m + kRows - 1) / kRows;
+   const auto* w2 = static_cast<const uint8_t*>(second.w);
++  if constexpr (kType == 14 && kCols >= 2 && kCols <= 6) {
++    /* Plain and paired Q6_K rows from 2 to 6 tokens: the split layout staged
++     * through LDS where it measured faster (staged_q6k). */
++    if (!w_up && second.m1 % kWave == 0 &&
++        (rows_per_x == m || rows_per_x % kWave == 0) &&
++        (uint64_t)m * S * kCols <= kSplitPartFloats &&
++        staged_q6k(m, k, rows_per_x, kCols)) {
++      const SplitScratch& scratch = split_scratch();
++      if (scratch.part) {
++        const uint32_t grid = (m + kWave - 1) / kWave * S;
++        staged_q6k_gemv_kernel<S, kCols, kCols == 4>
++            <<<grid, kWave * kWaves>>>(
++                static_cast<const uint8_t*>(w), x, tokens.x_stride, y,
++                tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1,
++                tokens.n, scratch.part, scratch.counter);
++        return;
++      }
++    }
++  }
+   if constexpr ((kType == 13 || kType == 12 || kType == 8 || kType == 14) &&
+                 kCols > 1) {
+     /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
+index dfb473e..0f70068 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
+@@ -610,6 +610,167 @@ struct Format<39> {
+   }
+ };
+ 
++/* ds41 (expert repack): the streamed store's repacked expert layout (see
++ * ds41_expert_gemv.hip.cpp, namespace rp). A lane still takes one weight row's
++ * whole block: Rp<T>::load reads its eight task units and d from the row's
++ * 32-row tile into kWords words (no realign), Rp<T>::sub returns the Sub the
++ * GGUF block gives (the same values, so the same products). */
++namespace rpf {
++struct Field {
++  uint32_t pre, s, g;
++  bool task;
++};
++__device__ __forceinline__ uint32_t off(Field fd, uint32_t nb, uint32_t b,
++                                        uint32_t t, uint32_t r) {
++  const uint32_t g = b / fd.g;
++  const uint32_t gg = nb - g * fd.g < fd.g ? nb - g * fd.g : fd.g;
++  return 32u * nb * fd.pre + g * (fd.task ? 8u : 1u) * 32u * fd.g * fd.s +
++         ((fd.task ? t * 32u : 0u) + r) * gg * fd.s + (b % fd.g) * fd.s;
++}
++template<int kType>
++struct Rp;
++/* IQ2_XXS words: 2t, 2t + 1 = task t's qs and aux words; 16 = d. */
++template<>
++struct Rp<16> {
++  static constexpr int kB = 66;
++  static __device__ __forceinline__ Raw<17> load(const uint8_t* tile,
++                                                 uint32_t nb, uint32_t b,
++                                                 uint32_t r) {
++    Raw<17> x;
++#pragma unroll
++    for (uint32_t t = 0; t < 8; ++t) {
++      const uint2 v =
++          *reinterpret_cast<const uint2*>(tile + off({0, 8, 2, true}, nb, b, t, r));
++      x.w[2 * t] = v.x;
++      x.w[2 * t + 1] = v.y;
++    }
++    x.w[16] = *reinterpret_cast<const uint16_t*>(
++        tile + off({64, 2, 4, false}, nb, b, 0, r));
++    return x;
++  }
++  static __device__ __forceinline__ Format<16>::Sub sub(const Raw<17>& b,
++                                                        int ib) {
++    const uint32_t aux = b.w[2 * ib + 1];
++    const float scale =
++        half_bits(b.w[16]) * (0.5f + static_cast<float>(aux >> 28)) * 0.25f;
++    return {b.w[2 * ib], aux, pack_half2(scale, scale)};
++  }
++};
++/* IQ1_S words: t = task t's qs; 8 + t / 2 = qh halves; 12 = d. */
++template<>
++struct Rp<19> {
++  static constexpr int kB = 50;
++  static __device__ __forceinline__ Raw<13> load(const uint8_t* tile,
++                                                 uint32_t nb, uint32_t b,
++                                                 uint32_t r) {
++    Raw<13> x;
++#pragma unroll
++    for (uint32_t t = 0; t < 8; ++t)
++      x.w[t] = *reinterpret_cast<const uint32_t*>(
++          tile + off({0, 4, 4, true}, nb, b, t, r));
++#pragma unroll
++    for (uint32_t t = 0; t < 8; t += 2)
++      x.w[8 + t / 2] =
++          *reinterpret_cast<const uint16_t*>(
++              tile + off({32, 2, 4, true}, nb, b, t, r)) |
++          (uint32_t)*reinterpret_cast<const uint16_t*>(
++              tile + off({32, 2, 4, true}, nb, b, t + 1, r))
++              << 16;
++    x.w[12] = *reinterpret_cast<const uint16_t*>(
++        tile + off({48, 2, 4, false}, nb, b, 0, r));
++    return x;
++  }
++  static __device__ __forceinline__ Format<19>::Sub sub(const Raw<13>& b,
++                                                        int ib) {
++    const uint32_t qh = (b.w[8 + ib / 2] >> (16 * (ib % 2))) & 0xffffu;
++    const float scale =
++        half_bits(b.w[12]) * static_cast<float>(2 * ((qh >> 12) & 7) + 1);
++    const float delta =
++        (qh & 0x8000u) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;
++    return {b.w[ib], qh, pack_half2(scale, scale * delta)};
++  }
++};
++/* IQ2_XS words: 2t, 2t + 1 = task t's qs; 16 + t / 4 = scale bytes; 18 = d. */
++template<>
++struct Rp<17> {
++  static constexpr int kB = 74;
++  static __device__ __forceinline__ Raw<19> load(const uint8_t* tile,
++                                                 uint32_t nb, uint32_t b,
++                                                 uint32_t r) {
++    Raw<19> x;
++#pragma unroll
++    for (uint32_t t = 0; t < 8; ++t) {
++      const uint2 v =
++          *reinterpret_cast<const uint2*>(tile + off({0, 8, 2, true}, nb, b, t, r));
++      x.w[2 * t] = v.x;
++      x.w[2 * t + 1] = v.y;
++    }
++#pragma unroll
++    for (uint32_t i = 0; i < 2; ++i) {
++      uint32_t w = 0;
++#pragma unroll
++      for (uint32_t j = 0; j < 4; ++j)
++        w |= (uint32_t)tile[off({64, 1, 4, true}, nb, b, 4 * i + j, r)]
++             << (8 * j);
++      x.w[16 + i] = w;
++    }
++    x.w[18] = *reinterpret_cast<const uint16_t*>(
++        tile + off({72, 2, 4, false}, nb, b, 0, r));
++    return x;
++  }
++  static __device__ __forceinline__ Format<17>::Sub sub(const Raw<19>& b,
++                                                        int ib) {
++    const uint32_t sc = (b.w[16 + ib / 4] >> (8 * (ib % 4))) & 0xffu;
++    const float d = half_bits(b.w[18]) * 0.25f;
++    const float lo = d * (0.5f + static_cast<float>(sc & 15u));
++    const float hi = d * (0.5f + static_cast<float>(sc >> 4));
++    return {{b.w[2 * ib], b.w[2 * ib + 1]},
++            {pack_half2(lo, lo), pack_half2(hi, hi)}};
++  }
++};
++/* IQ2_S words: 2t, 2t + 1 = task t's qs and signs; 16 + t / 2 = (qh, scale)
++ * byte pairs; 20 = d. */
++template<>
++struct Rp<22> {
++  static constexpr int kB = 82;
++  static __device__ __forceinline__ Raw<21> load(const uint8_t* tile,
++                                                 uint32_t nb, uint32_t b,
++                                                 uint32_t r) {
++    Raw<21> x;
++#pragma unroll
++    for (uint32_t t = 0; t < 8; ++t) {
++      const uint2 v =
++          *reinterpret_cast<const uint2*>(tile + off({0, 8, 2, true}, nb, b, t, r));
++      x.w[2 * t] = v.x;
++      x.w[2 * t + 1] = v.y;
++    }
++#pragma unroll
++    for (uint32_t t = 0; t < 8; t += 2)
++      x.w[16 + t / 2] =
++          *reinterpret_cast<const uint16_t*>(
++              tile + off({64, 2, 4, true}, nb, b, t, r)) |
++          (uint32_t)*reinterpret_cast<const uint16_t*>(
++              tile + off({64, 2, 4, true}, nb, b, t + 1, r))
++              << 16;
++    x.w[20] = *reinterpret_cast<const uint16_t*>(
++        tile + off({80, 2, 4, false}, nb, b, 0, r));
++    return x;
++  }
++  static __device__ __forceinline__ Format<22>::Sub sub(const Raw<21>& b,
++                                                        int ib) {
++    const uint32_t qhsc = b.w[16 + ib / 2] >> (16 * (ib % 2));
++    const uint32_t qh = qhsc & 0xffu;
++    const uint32_t sc = (qhsc >> 8) & 0xffu;
++    const float d = half_bits(b.w[20]) * 0.25f;
++    const float lo = d * (0.5f + static_cast<float>(sc & 15u));
++    const float hi = d * (0.5f + static_cast<float>(sc >> 4));
++    return {b.w[2 * ib], b.w[2 * ib + 1], qh,
++            {pack_half2(lo, lo), pack_half2(hi, hi)}};
++  }
++};
++}  // namespace rpf
++
++
+ /* Lane L's word from lane L ^ 16, without the destination's old value
+  * (fetch-inactive and bound-control set; every lane is active here), so no
+  * register is copied for it before each permute. */
+@@ -647,7 +808,8 @@ __device__ __forceinline__ float finite_or_zero(float v) {
+ 
+ /* kRanged builds the ranged, sorted variant (TP2 prefill); the full-range
+  * build is the one-host kernel as it was. */
+-template<int kType, int kSlots, bool kPair, bool kHalfOut, bool kRanged>
++template<int kType, int kSlots, bool kPair, bool kHalfOut, bool kRanged,
++         bool kRp = false>
+ __global__ __launch_bounds__(256) void routed_f16_kernel(
+     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+     const uint8_t* const* __restrict__ w0_table,
+@@ -689,6 +851,7 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+   const uint64_t row_bytes = (uint64_t)k / 256 * F::kBytes;
+   const uint8_t* wp[2];
+   uint32_t row[2];
++  uint32_t rr[2] = {0, 0};  // kRp: the row within its 32-row tile
+ #pragma unroll
+   for (int p = 0; p < 2; ++p) {
+     row[p] = r_wave + (kPair ? 0 : 16 * p) + lane % 16;
+@@ -697,7 +860,13 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+       base = w1_table ? w1_table[expert] : w1 + (uint64_t)expert * expert_bytes;
+     else
+       base = w0_table ? w0_table[expert] : w0 + (uint64_t)expert * expert_bytes;
+-    wp[p] = base + (uint64_t)(row[p] < m ? row[p] : m - 1) * row_bytes;
++    const uint32_t rc = row[p] < m ? row[p] : m - 1;
++    if constexpr (kRp) {
++      wp[p] = base + (uint64_t)(rc / 32) * 32 * row_bytes;
++      rr[p] = rc % 32;
++    } else {
++      wp[p] = base + (uint64_t)rc * row_bytes;
++    }
+   }
+ 
+   float8 acc[2][kTiles];
+@@ -739,13 +908,22 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+    * loads fetched again from DRAM. */
+   const int h = lane / 16;
+   const uint8_t* own = h ? wp[1] : wp[0];
++  const uint32_t own_r = h ? rr[1] : rr[0];
+   const uint32_t blocks = k / 256;
+-  Block next_blk = load_raw<F::kWords>(own);
++  /* kRp: the block's words gathered from the row's repacked tile, aligned
++   * as they arrive (rpf::Rp). */
++  auto load_block = [&](uint32_t b) -> Block {
++    if constexpr (kRp)
++      return rpf::Rp<kType>::load(own, blocks, b, own_r);
++    else
++      return load_raw<F::kWords>(own + (uint64_t)b * F::kBytes);
++  };
++  Block next_blk = load_block(0);
+   for (uint32_t sb = 0; sb < blocks; ++sb) {
+     Block mine = next_blk;
+     if (sb + 1 < blocks)
+-      next_blk = load_raw<F::kWords>(own + (uint64_t)(sb + 1) * F::kBytes);
+-    if constexpr (!F::kAligned)
++      next_blk = load_block(sb + 1);
++    if constexpr (!F::kAligned && !kRp)
+       mine = realign(mine,
+                      (reinterpret_cast<uintptr_t>(own) + sb * F::kBytes) & 3);
+ #pragma unroll
+@@ -762,7 +940,10 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+       for (int jj = 0; jj < kStageK / 32; ++jj) {
+         const int ib = stage * (kStageK / 32) + jj;
+         typename F::Sub sub[2];
+-        share_sub(F::sub(mine, ib), h, sub);
++        if constexpr (kRp)
++          share_sub(rpf::Rp<kType>::sub(mine, ib), h, sub);
++        else
++          share_sub(F::sub(mine, ib), h, sub);
+ #pragma unroll
+         for (int e2 = 0; e2 < 2; ++e2) {
+           /* Each half-wave decodes one of the two groups (half h group
+@@ -859,7 +1040,7 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+   }
+ }
+ 
+-template<int kType, int kSlots>
++template<int kType, int kSlots, bool kRp = false>
+ void launch_routed(const uint8_t* w, const uint8_t* w_up,
+                    const uint8_t* const* w_table,
+                    const uint8_t* const* w_up_table, uint64_t expert_bytes,
+@@ -871,28 +1052,34 @@ void launch_routed(const uint8_t* w, const uint8_t* w_up,
+   /* IQ3_S serves down projections only: ds41_v41_routed_f16 refuses it a
+    * w_up. A full-range, unsorted call runs the one-host build. */
+   const bool ranged = lo > 0 || hi < INT32_MAX || sorted;
+-  if (w_up && y_half && ranged)
+-    routed_f16_kernel<kType, kSlots, true, true, true>
+-        <<<dim3((m + 127) / 128, n_tiles), 256>>>(
+-            w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
+-            tiles, route_w, limit, y, m, k, lo, hi, sorted);
+-  else if (w_up && y_half)
+-    routed_f16_kernel<kType, kSlots, true, true, false>
++  /* ds41: the repacked (kRp) builds are the one-host ones only; the
++   * entry refuses a ranged call over repacked tables. */
++  if (kRp && ranged)
++    return;
++  if (w_up && y_half && ranged) {
++    if constexpr (!kRp)
++      routed_f16_kernel<kType, kSlots, true, true, true>
++          <<<dim3((m + 127) / 128, n_tiles), 256>>>(
++              w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows,
++              bounds, tiles, route_w, limit, y, m, k, lo, hi, sorted);
++  } else if (w_up && y_half)
++    routed_f16_kernel<kType, kSlots, true, true, false, kRp>
+         <<<dim3((m + 127) / 128, n_tiles), 256>>>(
+             w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
+             tiles, route_w, limit, y, m, k, lo, hi, sorted);
+   else if (w_up)
+-    routed_f16_kernel<kType, kSlots, true, false, false>
++    routed_f16_kernel<kType, kSlots, true, false, false, kRp>
+         <<<dim3((m + 127) / 128, n_tiles), 256>>>(
+             w, w_up, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds,
+             tiles, route_w, limit, y, m, k, lo, hi, sorted);
+-  else if (ranged)
+-    routed_f16_kernel<kType, kSlots, false, false, true>
+-        <<<dim3((m + 255) / 256, n_tiles), 256>>>(
+-            w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
+-            bounds, tiles, nullptr, 0.0f, y, m, k, lo, hi, sorted);
+-  else
+-    routed_f16_kernel<kType, kSlots, false, false, false>
++  else if (ranged) {
++    if constexpr (!kRp)
++      routed_f16_kernel<kType, kSlots, false, false, true>
++          <<<dim3((m + 255) / 256, n_tiles), 256>>>(
++              w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
++              bounds, tiles, nullptr, 0.0f, y, m, k, lo, hi, sorted);
++  } else
++    routed_f16_kernel<kType, kSlots, false, false, false, kRp>
+         <<<dim3((m + 255) / 256, n_tiles), 256>>>(
+             w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows,
+             bounds, tiles, nullptr, 0.0f, y, m, k, lo, hi, sorted);
+@@ -917,6 +1104,28 @@ void launch_routed(uint32_t tile_slots, const uint8_t* w, const uint8_t* w_up,
+                              limit, y, y_half, m, k, lo, hi, sorted);
+ }
+ 
++/* ds41 (expert repack): the same launches over repacked store tables. */
++template<int kType>
++void launch_routed_rp(uint32_t tile_slots, const uint8_t* w,
++                      const uint8_t* w_up, const uint8_t* const* w_table,
++                      const uint8_t* const* w_up_table, uint64_t expert_bytes,
++                      const uint16_t* x, uint32_t x_div, const int32_t* rows,
++                      const int32_t* bounds, const int32_t* tiles,
++                      uint32_t n_tiles, const float* route_w, float limit,
++                      void* y, int y_half, uint32_t m, uint32_t k, int32_t lo,
++                      int32_t hi, int sorted) {
++  if (tile_slots == 128)
++    launch_routed<kType, 128, true>(w, w_up, w_table, w_up_table, expert_bytes,
++                                    x, x_div, rows, bounds, tiles, n_tiles,
++                                    route_w, limit, y, y_half, m, k, lo, hi,
++                                    sorted);
++  else
++    launch_routed<kType, 64, true>(w, w_up, w_table, w_up_table, expert_bytes,
++                                   x, x_div, rows, bounds, tiles, n_tiles,
++                                   route_w, limit, y, y_half, m, k, lo, hi,
++                                   sorted);
++}
++
+ }  // namespace
+ 
+ extern "C" int ds41_v41_routed_f16_range(
+@@ -936,6 +1145,29 @@ extern "C" int ds41_v41_routed_f16_range(
+   const auto* b = static_cast<const uint8_t*>(w_up);
+   const auto* ta = reinterpret_cast<const uint8_t* const*>(w_table);
+   const auto* tb = reinterpret_cast<const uint8_t* const*>(w_up_table);
++  /* ds41: streamed store tables of a repacked type read the kernel
++   * layout (DS41_EXPERT_REPACK, DS41_EXPERT_REPACK_TYPES). */
++  if (ta && (!b || tb) && ds41_v41_expert_repack() &&
++      ds41_v41_expert_repack_type(type)) {
++    if (ranged)
++      return 1;  // TP2 ranged passes run on resident weights, not tables
++#define DS41_RP_ROUTED(T)                                                   \
++  case T:                                                                   \
++    launch_routed_rp<T>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div,   \
++                        rows, bounds, tiles, n_tiles, route_w, limit, y,    \
++                        y_half, m, k, lo, hi, sorted);                      \
++    break;
++    switch (type) {
++      DS41_RP_ROUTED(19)
++      DS41_RP_ROUTED(16)
++      DS41_RP_ROUTED(17)
++      DS41_RP_ROUTED(22)
++      default:
++        return 1;
++    }
++#undef DS41_RP_ROUTED
++    return hipGetLastError() == hipSuccess ? 0 : 1;
++  }
+   switch (type) {
+     case 19:
+       launch_routed<19>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+index 9f36cce..7ee77e4 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+@@ -144,6 +144,23 @@ int ds41_v41_gemv_experts_grouped(
+     float* y, uint32_t m, uint32_t k, const void* const* w_table = nullptr,
+     const void* const* w_up_table = nullptr, int zero_dropped = 1);
+ 
++/* ds41 (expert repack): expert slots in the repacked kernel layout. 1 when the
++ * streamed store repacks the experts it uploads and the expert kernels read
++ * tables (w_table) in that layout (DS41_EXPERT_REPACK, default 1; 0 keeps the
++ * GGUF layout and the production kernels). */
++int ds41_v41_expert_repack(void);
++/* 1 for the types the layout covers and the store repacks: IQ1_S (19),
++ * IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), narrowed by DS41_EXPERT_REPACK_TYPES
++ * (a comma list of those ids; a type left out keeps the GGUF layout and
++ * gufo's own kernels). */
++int ds41_v41_expert_repack_type(int type);
++/* Uploads GGUF bytes [within, within + bytes) of consecutive expert matrices
++ * (m x k, matrix i at dst - within + i * matrix bytes) from src (host-mapped or
++ * device memory) into the repacked layout at their place, on `stream`. */
++int ds41_v41_expert_upload(int type, uint32_t m, uint32_t k, const void* src,
++                           uint64_t within, uint64_t bytes, void* dst,
++                           hipStream_t stream);
++
+ /* Batched dense projections (Q5_K, Q6_K, Q8_0) on the FP16 matrix cores: for
+  * each group z < groups, out[t, z m + r] = W_z[r] . x[t, z k : z k + k] over n
+  * tokens, W_z the z-th [m][k] matrix stored back to back; x rows hold groups *
+diff --git a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
+index 3ee87a6..634222f 100644
+--- a/src/models/deepseek41flash/runner.cpp
++++ b/src/models/deepseek41flash/runner.cpp
+@@ -7,6 +7,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <exception>
+ #include <gufo/ext/component_cache_resources.hpp>
+ #include <gufo/ext/experimental/device_lora.hpp>
+@@ -164,22 +165,28 @@ public:
+   void Acquire(Session& session, std::size_t remaining) {
+     const std::lock_guard lock(mutex_);
+     auto* store = model_->ExpertStore();
+-    const std::uint64_t bytes = session.WideScratchBytes(remaining);
++    /* ds41: rows kept mapped (GUFO_WIDE_KEEP) serve later prompts, so
++     * they are all mapped, not only the ones this prompt needs. */
++    const std::uint64_t map_rows = WideKeep() ? 0 : remaining;
++    const std::uint64_t bytes = session.WideScratchBytes(map_rows);
+     if (owner_ || refused_ == &session || !bytes)
+       return;
+     const auto start = std::chrono::steady_clock::now();
+     const std::uint64_t need =
+         bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
+     const std::uint64_t available = ext::HostAvailableBytes();
+-    if (store && !Worthwhile(store->GetStats(), remaining, bytes,
+-                             available < need ? need - available : 0))
++    /* ds41: DS41_WIDE_MIN takes gufo 0.42's rule, wide whenever the
++     * prompt reaches it (WantsWidePrefill), without the gate. */
++    if (store && !ds41_wide_min_tokens() &&
++        !Worthwhile(store->GetStats(), remaining, bytes,
++                    available < need ? need - available : 0))
+       return;
+     const std::uint64_t released =
+         store && available < need ? store->Release(need - available) : 0;
+     const bool held = store && available < need;
+     const auto mapping = std::chrono::steady_clock::now();
+     const std::uint64_t after = ext::HostAvailableBytes();
+-    const bool mapped = after >= need && session.MapWideScratch(remaining);
++    const bool mapped = after >= need && session.MapWideScratch(map_rows);
+     const auto end = std::chrono::steady_clock::now();
+     if (mapped) {
+       map_bytes_ += bytes;
+@@ -212,7 +219,7 @@ public:
+     const std::lock_guard lock(mutex_);
+     if (refused_ == &session)
+       refused_ = nullptr;
+-    if (owner_ == &session)
++    if (owner_ == &session && !KeepMapped())
+       ReleaseLocked();
+   }
+ 
+@@ -220,10 +227,22 @@ public:
+   void Idle() noexcept {
+     const std::lock_guard lock(mutex_);
+     refused_ = nullptr;
+-    if (owner_)
++    if (owner_ && !KeepMapped())
+       ReleaseLocked();
+   }
+ 
++  // ds41: GUFO_WIDE_KEEP=1 keeps the wide rows mapped after a prompt
++  // when mapping them borrowed nothing from the expert cache, so later long
++  // prompts skip the 0.3-1.3 s map (they stay the first owner's).
++  static bool WideKeep() noexcept {
++    static const bool on = [] {
++      const char* v = std::getenv("GUFO_WIDE_KEEP");
++      return v && *v == '1';
++    }();
++    return on;
++  }
++  bool KeepMapped() const noexcept { return WideKeep() && !store_held_; }
++
+   // Runs `allocate`, which takes `bytes` of new GPU or pinned memory, after
+   // the expert cache gave back what the host lacks for them beside the
+   // cache's floor, and lets the cache grow back afterwards unless the wide
+@@ -294,8 +313,9 @@ private:
+         std::max<std::uint64_t>(model_->PrefillBatch(), 1);
+     const double narrow_passes =
+         static_cast<double>((remaining + narrow - 1) / narrow);
+-    const double wide_passes = static_cast<double>(
+-        (remaining + DS41_WIDE_PREFILL_BATCH - 1) / DS41_WIDE_PREFILL_BATCH);
++    const std::uint64_t wide = ds41_wide_prefill_batch();  // ds41
++    const double wide_passes =
++        static_cast<double>((remaining + wide - 1) / wide);
+     const double saved_ns =
+         rows ? static_cast<double>(stats.narrow_read_wait_ns) / rows *
+                    static_cast<double>(remaining) *
+diff --git a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+index 52e50e8..cb52d38 100644
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp
+@@ -18,6 +18,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "ds41_v41.h"
+ #include "model.h"
+ #include "model_data_internal.h"
+ 
+@@ -60,6 +61,13 @@ struct ds41_expert_store {
+   uint32_t n_expert = DS41_MAX_EXPERT;  // routed experts per layer in the GGUF
+   /* Free memory ds41_expert_store_fit_available leaves for the sessions. */
+   uint64_t headroom = 0;
++  /* ds41 (expert repack): each piece's matrix as the store repacks it on
++   * upload (type 0: a plain copy). */
++  struct Repack {
++    int type = 0;
++    uint32_t m = 0, k = 0;
++  };
++  std::array<std::array<Repack, 3>, DS41_N_LAYER> repack{};
+ };
+ 
+ namespace {
+@@ -118,6 +126,28 @@ bool histogram_ranking(const ds41_expert_store& store, const char* path,
+   return true;
+ }
+ 
++/* Layout::upload: a read of a repacked type lands in the kernel layout
++ * (ds41_v41_expert_upload reads the pinned buffer in place); anything else is
++ * the store's plain copy. */
++int upload_expert(void* context, uint32_t layer, uint32_t piece,
++                  const void* src, uint64_t within, uint64_t bytes,
++                  uint8_t* dst, hipStream_t stream) {
++  const auto* owner = static_cast<const ds41_expert_store*>(context);
++  const ds41_expert_store::Repack& r = owner->repack[layer][piece];
++  if (!r.type)
++    return hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream) ==
++                   hipSuccess
++               ? 0
++               : 1;
++  void* device_src = nullptr;
++  if (hipHostGetDevicePointer(&device_src, const_cast<void*>(src), 0) !=
++          hipSuccess ||
++      !device_src)
++    device_src = const_cast<void*>(src);
++  return ds41_v41_expert_upload(r.type, r.m, r.k, device_src, within, bytes,
++                                dst, stream);
++}
++
+ }  // namespace
+ 
+ uint64_t ds41_expert_available_memory() {
+@@ -144,15 +174,40 @@ ds41_expert_store* ds41_expert_store_create(const ds41_model* model,
+   layout.max_batch_tokens = DS41_WIDE_PREFILL_BATCH;
+   layout.table_experts = DS41_MAX_EXPERT;  // kernels index a fixed-width table
+   layout.layers.resize(DS41_N_LAYER);
++  const bool repack = ds41_v41_expert_repack() != 0;
++  uint32_t repacked = 0;
+   for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
+     const auto& w = weights->layer[layer];
+     const ds41_tensor* tensors[] = {w.ffn_gate_exps, w.ffn_up_exps,
+                                     w.ffn_down_exps};
+-    for (const ds41_tensor* t : tensors) {
++    for (uint32_t pi = 0; pi < 3; ++pi) {
++      const ds41_tensor* t = tensors[pi];
+       if (!t || !t->bytes || t->bytes % owner->n_expert)
+         return nullptr;
+       gufo::expert_stream::Piece piece;
+       piece.bytes = t->bytes / owner->n_expert;
++      /* A matrix the kernels read in the repacked layout: k = dim[0],
++       * m = dim[1], whole 32-row tiles. */
++      if (repack && ds41_v41_expert_repack_type((int)t->type) &&
++          t->ndim >= 2 && t->dim[0] % 256 == 0 && t->dim[1] % 32 == 0) {
++        const uint64_t block = t->type == 16 ? 66 : t->type == 19 ? 50
++                               : t->type == 17 ? 74 : 82;
++        if (t->dim[1] * (t->dim[0] / 256) * block == piece.bytes) {
++          owner->repack[layer][pi] = {(int)t->type, (uint32_t)t->dim[1],
++                                      (uint32_t)t->dim[0]};
++          ++repacked;
++        }
++      }
++      /* The kernels read every table of a repacked type in the kernel
++       * layout: a matrix the upload cannot repack must not be served. */
++      if (repack && ds41_v41_expert_repack_type((int)t->type) &&
++          !owner->repack[layer][pi].type) {
++        fprintf(stderr,
++                "ds41: expert matrix %u/%u (type %u) has no repacked layout; "
++                "run with DS41_EXPERT_REPACK=0\n",
++                layer, pi, t->type);
++        return nullptr;
++      }
+       for (uint32_t s = 0; s < model->n_shards; ++s) {
+         const uint64_t start = model->shard_offset[s];
+         if (t->abs_offset >= start &&
+@@ -190,7 +245,33 @@ ds41_expert_store* ds41_expert_store_create(const ds41_model* model,
+   policy.ranking_source = source;
+   if (const char* path = std::getenv("DS41_EXPERT_TRACE"); path && *path)
+     policy.trace_path = path;
++  /* ds41: store policy overrides (unset = gufo defaults). */
++  const auto env_num = [](const char* name, double fallback) {
++    const char* v = std::getenv(name);
++    return v && *v ? std::strtod(v, nullptr) : fallback;
++  };
++  policy.demand_stage_rows =
++      (uint32_t)env_num("DS41_DEMAND_ROWS", policy.demand_stage_rows);
++  policy.prefetch_stage_rows =
++      (uint32_t)env_num("DS41_PREFETCH_ROWS", policy.prefetch_stage_rows);
++  policy.use_half_life = env_num("DS41_HALF_LIFE", policy.use_half_life);
++  policy.sweep_tokens =
++      (uint32_t)env_num("DS41_SWEEP_TOKENS", policy.sweep_tokens);
++  policy.recent_rows = (uint32_t)env_num("DS41_RECENT_ROWS", policy.recent_rows);
++  fprintf(stderr,
++          "ds41 lab: store policy demand_rows=%u prefetch_rows=%u "
++          "half_life=%.0f sweep_tokens=%u recent_rows=%u\n",
++          policy.demand_stage_rows, policy.prefetch_stage_rows,
++          policy.use_half_life, policy.sweep_tokens, policy.recent_rows);
+   policy.log_tag = "ds41";
++  if (repack) {
++    layout.upload = upload_expert;
++    layout.upload_context = owner.get();
++  }
++  fprintf(stderr,
++          "ds41 lab: expert repack %s (%u of %u expert matrices in the kernel "
++          "layout; DS41_EXPERT_REPACK=0 keeps the GGUF layout)\n",
++          repack ? "on" : "off", repacked, 3u * DS41_N_LAYER);
+   owner->store = gufo::expert_stream::Store::Create(layout, policy);
+   if (!owner->store)
+     return nullptr;
+diff --git a/src/models/deepseek41flash/runtime/model.h b/src/models/deepseek41flash/runtime/model.h
+index aef9af6..9152806 100644
+--- a/src/models/deepseek41flash/runtime/model.h
++++ b/src/models/deepseek41flash/runtime/model.h
+@@ -341,6 +341,14 @@ uint64_t ds41_decoder_wide_bytes(const ds41_decoder* decoder, uint64_t rows);
+ bool ds41_decoder_streamed(const ds41_decoder* decoder);
+ uint32_t ds41_decoder_prefill_width(const ds41_decoder* decoder,
+                                     uint64_t remaining);
++/* ds41 (wide passes): the rows of a streamed engine's wide prefill
++ * passes, DS41_WIDE_BATCH (2048 to DS41_WIDE_PREFILL_BATCH, a multiple of
++ * 16; unset: DS41_WIDE_PREFILL_BATCH), and DS41_WIDE_MIN, the uncached
++ * prompt tokens from which a streamed prompt goes wide whenever its rows can
++ * be mapped, without the runner's Worthwhile gate (gufo 0.42's rule; unset or
++ * 0: gufo's own threshold and gate). */
++uint32_t ds41_wide_prefill_batch();
++uint64_t ds41_wide_min_tokens();
+ int ds41_decoder_map_wide(ds41_decoder* decoder, uint64_t rows);
+ void ds41_decoder_release_wide(ds41_decoder* decoder);
+ /* Releases the wide rows of every decoder of the engine. */
+diff --git a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+index 61f28da..7970fe8 100644
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -14,6 +14,7 @@
+ #include <cmath>
+ #include <condition_variable>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <gufo/ext/experimental/device_lora.hpp>
+@@ -3036,7 +3037,7 @@ std::shared_ptr<SharedActivations> make_activations(ds41_engine* engine,
+    * batch's smaller buffers are allocated wide; the score groups stay narrow.
+    */
+   const uint64_t wide_cap =
+-      engine->expert_store ? DS41_WIDE_PREFILL_BATCH : kMaxBatch;
++      engine->expert_store ? ds41_wide_prefill_batch() : kMaxBatch;
+   const bool wide = ok && !engine->tp &&
+                     cap == engine->prefill_batch / 16 * 16 && cap < wide_cap;
+   const uint64_t wcap = wide ? wide_cap : cap;
+@@ -3347,13 +3348,40 @@ bool ds41_decoder_streamed(const ds41_decoder* d) {
+   return d && d->engine && d->engine->expert_store;
+ }
+ 
++namespace {
++/* ds41: an environment count, clamped; `fallback` when unset. */
++uint64_t env_u64(const char* name, uint64_t fallback, uint64_t lo,
++                 uint64_t hi) {
++  const char* v = std::getenv(name);
++  if (!v || !*v)
++    return fallback;
++  return std::clamp<uint64_t>(std::strtoull(v, nullptr, 10), lo, hi);
++}
++}  // namespace
++
++uint32_t ds41_wide_prefill_batch() {
++  static const uint32_t v =
++      (uint32_t)(env_u64("DS41_WIDE_BATCH", DS41_WIDE_PREFILL_BATCH,
++                         DS41_DEFAULT_PREFILL_BATCH, DS41_WIDE_PREFILL_BATCH) /
++                 16 * 16);
++  return v;
++}
++
++uint64_t ds41_wide_min_tokens() {
++  static const uint64_t v = env_u64("DS41_WIDE_MIN", 0, 0, 1ull << 30);
++  return v;
++}
++
+ uint32_t ds41_decoder_prefill_width(const ds41_decoder* d, uint64_t remaining) {
+   if (!d)
+     return 0;
+   /* A streamed prompt needing more than one default pass goes wide: each
+-   * pass it saves skips a read of the uncached experts its rows route to. */
++   * pass it saves skips a read of the uncached experts its rows route to.
++   * ds41: DS41_WIDE_MIN sets a streamed engine's threshold instead. */
+   const uint64_t threshold = d->engine && !d->engine->expert_store
+                                  ? kMaxBatch
++                             : ds41_wide_min_tokens()
++                                 ? ds41_wide_min_tokens()
+                                  : (uint64_t)d->shared->narrow.capacity + 1;
+   return ds41_decoder_wide_bytes(d, 0) && remaining >= threshold
+              ? d->shared->wide.capacity
+diff --git a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deepseek41flash/runtime/v41_session.cpp
+index 80082d9..e8ae309 100644
+--- a/src/models/deepseek41flash/runtime/v41_session.cpp
++++ b/src/models/deepseek41flash/runtime/v41_session.cpp
+@@ -107,6 +107,9 @@ struct ds41_session {
+                                               87.5f, 98.1f, 109.2f};
+     float draft_ms = 5.5f;
+     float gain_ms = kGainPrior;
++    /* ds41 (DS41_SAMPLED_CUT): acceptance of a sampled draft by the
++     * drafter's top probability q, in buckets of 0.2; learned online. */
++    float sacc[5] = {0.25f, 0.4f, 0.55f, 0.75f, 0.9f};
+     uint32_t plain = 0;  // plain steps since the last cycle
+     uint32_t probe =
+         kProbeFirst;  // plain steps before a one-draft cycle re-measures
+@@ -636,6 +639,25 @@ void ema(float& v, float x, float rate = kPolicyRate) {
+   v += rate * (x - v);
+ }
+ 
++/* ds41 (timing-aware sampled draft cut):
++ * DS41_SAMPLED_CUT=1 gives sampled cycles the greedy path's timing-aware
++ * policy: draft only while drafting pays (gain_ms vs draft_ms, with probes),
++ * then verify the prefix that maximizes expected emitted tokens per ms, with
++ * acceptance estimated from the drafter's top probability q. The cut depends
++ * only on q and past timings, never on the target's probabilities, so
++ * speculative sampling stays exact; seeded outputs depend on timing. */
++bool sampled_cut_enabled() {
++  static const bool v = [] {
++    const char* e = std::getenv("DS41_SAMPLED_CUT");
++    return e && *e == '1';
++  }();
++  return v;
++}
++constexpr float kSaccPrior[5] = {0.25f, 0.4f, 0.55f, 0.75f, 0.9f};
++uint32_t sacc_bucket(float top) {
++  return (uint32_t)std::clamp((int)(top * 5.0f), 0, 4);
++}
++
+ /* The request's next token from target logits: the argmax (greedy) or a
+  * draw by the request's sampler. */
+ int draw(const ds41_session* s, const ds41_dspark_sampler* sampler,
+@@ -734,6 +756,10 @@ struct Cycle {
+    * whether a learned cycle drafted and the saving its width predicts, and
+    * the drafter's outputs. */
+   bool draft = false, learned = false, drafted = false;
++  /* ds41: a sampled cycle under the timing-aware cut (DS41_SAMPLED_CUT)
++   * and the drafts its drafter produced before the cut. */
++  bool scut = false;
++  uint32_t n_drafts = 0;
+   float gain = 0.0f;
+   float top[DS41_DSPARK_BLOCK] = {}, confidence[DS41_DSPARK_BLOCK] = {};
+   std::chrono::steady_clock::time_point t0, t1;
+@@ -850,9 +876,11 @@ int prepare(Cycle& c, char* error, size_t capacity) {
+         std::min({(uint32_t)DS41_DSPARK_BLOCK, item.max_draft_tokens, room,
+                   c.stochastic ? UINT32_MAX : c.cap});
+     c.learned = !c.stochastic && ds41_dspark_has_confidence(s->engine->dspark);
+-    c.tail = c.stochastic ? limit
+-             : c.learned  ? (learned_drafts(s) ? limit : 0)
+-                          : draft_width(s, limit);
++    c.scut = c.stochastic && sampled_cut_enabled();
++    c.tail = c.scut         ? (learned_drafts(s) ? limit : 0)
++             : c.stochastic ? limit
++             : c.learned    ? (learned_drafts(s) ? limit : 0)
++                            : draft_width(s, limit);
+     c.plain = c.tail == 0;
+     if (c.tail != 0 && ds41_dspark_state_end(s->dspark) != c.first)
+       c.tail = 0;
+@@ -917,6 +945,18 @@ void finish_draft(Cycle& c, bool drafted) {
+     c.tail = best_width(s, c.confidence, c.tail, true, &c.gain);
+   } else if (c.learned) {
+     c.tail = 0;
++  } else if (c.scut && drafted) {
++    auto& p = s->policy;
++    if (!c.shared)
++      ema(p.draft_ms, ms(c.t0, c.t1));
++    c.drafted = true;
++    c.n_drafts = c.tail;
++    float acc[DS41_DSPARK_BLOCK];
++    for (uint32_t k = 0; k < c.tail; k++)
++      acc[k] = p.sacc[sacc_bucket(c.top[k])];
++    c.tail = best_width(s, acc, c.tail, true, &c.gain);
++  } else if (c.scut) {
++    c.tail = 0;
+   } else if (c.stochastic) {
+     uint32_t confident = 0;
+     while (confident < c.tail &&
+@@ -1282,6 +1322,26 @@ int finish_cycle(Cycle& c, char* error, size_t capacity,
+   auto& p = s->policy;
+   if (c.drafted)
+     learned_outcome(s, c, accepted, t2);
++  if (c.scut && c.drafted) {
++    /* Verified drafts up to the first rejection teach their bucket; drafts
++     * the cut skipped relax theirs toward the prior, so it is retried. */
++    for (uint32_t k = 0; k < c.n_drafts; k++) {
++      const uint32_t b = sacc_bucket(c.top[k]);
++      if (k < c.tail && k < accepted)
++        ema(p.sacc[b], k + 1 < accepted ? 1.0f : 0.0f);
++      else if (k >= c.tail)
++        ema(p.sacc[b], kSaccPrior[b], kPolicyRelax);
++    }
++  }
++  if (trace && c.scut)
++    fprintf(stderr,
++            "ds41: sampled pos=%u drafted=%d width=%u emitted=%u "
++            "top=%.3f,%.3f,%.3f,%.3f,%.3f draft=%.1fms verify=%.1fms "
++            "gain_ms=%.1f draft_ms=%.1f plain_ms=%.1f\n",
++            c.first, c.drafted, c.tail, accepted, c.top[0], c.top[1], c.top[2],
++            c.top[3], c.top[4], c.drafted ? ms(c.t0, c.t1) : 0.0f,
++            ms(c.drafted ? c.t1 : c.t0, t2), p.gain_ms, p.draft_ms,
++            p.verify_ms[0]);
+   if (trace && c.learned)
+     fprintf(stderr,
+             "ds41: learned pos=%u drafted=%d width=%u emitted=%u "
+@@ -1293,7 +1353,7 @@ int finish_cycle(Cycle& c, char* error, size_t capacity,
+             p.gain_ms, p.draft_ms, p.verify_ms[0]);
+   if (m == 1) {
+     /* A plain step's time; after a discarded draft, the part after it. */
+-    if (!c.shared && (c.plain || c.learned)) {
++    if (!c.shared && (c.plain || c.learned || c.scut)) {
+       ema(p.verify_ms[0], ms(c.plain ? c.t0 : c.t1, t2));
+       for (uint32_t w = 1; w <= DS41_DSPARK_BLOCK; w++)
+         p.verify_ms[w] = std::max(p.verify_ms[w], p.verify_ms[w - 1] + 8.0f);
+diff --git a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+index b747490..687a124 100644
+--- a/src/runtime/hip/expert_stream/store.cpp
++++ b/src/runtime/hip/expert_stream/store.cpp
+@@ -340,6 +340,11 @@ struct ReadTask {
+   /* Prefetch bookkeeping of the owning job; null for demand reads. */
+   std::atomic<uint64_t>* job_bytes = nullptr;
+   std::atomic<bool>* job_failed = nullptr;
++  /* ds41 (Layout::upload): the piece the read starts in and its offset
++   * there. */
++  uint32_t layer = 0;
++  uint32_t piece = 0;
++  uint64_t within = 0;
+ };
+ 
+ /* A recorded router prediction: the ids live in caller-owned pinned memory
+@@ -434,8 +439,12 @@ bool read_direct(platform::PlatformFile file, uint8_t* dst, uint64_t bytes,
+  * valid. */
+ class ReadPool {
+ public:
+-  ReadPool(const std::array<uint8_t*, kReadWorkers>& buffers, int device)
+-      : buffers_(buffers), device_(device) {
++  using UploadFn = int (*)(void*, uint32_t, uint32_t, const void*, uint64_t,
++                           uint64_t, uint8_t*, hipStream_t);
++  ReadPool(const std::array<uint8_t*, kReadWorkers>& buffers, int device,
++           UploadFn upload = nullptr, void* upload_context = nullptr)
++      : buffers_(buffers), device_(device), upload_(upload),
++        upload_context_(upload_context) {
+     bool streams_ok = true;
+     for (uint32_t i = 0; i < kReadWorkers && streams_ok; ++i)
+       streams_ok = hipStreamCreateWithFlags(
+@@ -644,6 +653,15 @@ public:
+   }
+ 
+   uint64_t direct_reads() const { return direct_reads_.load(); }
++  /* ds41 instrumentation: worker time in reads and in uploads (summed
++   * over workers), bytes and tasks, since the last call. */
++  void TakeIo(uint64_t* read_ns, uint64_t* upload_ns, uint64_t* bytes,
++              uint64_t* tasks) {
++    *read_ns = io_read_ns_.exchange(0);
++    *upload_ns = io_upload_ns_.exchange(0);
++    *bytes = io_bytes_.exchange(0);
++    *tasks = io_tasks_.exchange(0);
++  }
+   uint64_t buffered_reads() const { return buffered_reads_.load(); }
+ 
+ private:
+@@ -673,6 +691,7 @@ private:
+     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
+                                               kDirectAlign * kDirectAlign);
+     uint64_t skip = 0;
++    const auto t_read = std::chrono::steady_clock::now();
+     const bool direct =
+         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
+     if (direct)
+@@ -683,17 +702,32 @@ private:
+     }
+     if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
+       return false;
++    const auto t_upload = std::chrono::steady_clock::now();
++    io_read_ns_ += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(t_upload - t_read)
++            .count());
++    io_bytes_ += task.bytes;
++    ++io_tasks_;
+     {
+       // Device work of this thread's own: a remap barrier elsewhere waits
+       // for it and holds the next upload back (RemapBarrier).
+       const mem::DeviceWorkScope device_work;
+-      if (hipMemcpyAsync(task.destination, buffer + skip, task.bytes,
+-                         hipMemcpyHostToDevice,
+-                         streams_[index]) != hipSuccess ||
++      /* ds41: with Layout::upload (the expert repack) the read lands
++       * through it instead of the plain copy. */
++      if ((upload_ ? upload_(upload_context_, task.layer, task.piece,
++                             buffer + skip, task.within, task.bytes,
++                             task.destination, streams_[index]) != 0
++                   : hipMemcpyAsync(task.destination, buffer + skip,
++                                    task.bytes, hipMemcpyHostToDevice,
++                                    streams_[index]) != hipSuccess) ||
+           hipEventRecord(events_[index], streams_[index]) != hipSuccess ||
+           hipEventSynchronize(events_[index]) != hipSuccess)
+         return false;
+     }
++    io_upload_ns_ += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - t_upload)
++            .count());
+     if (task.job_bytes)
+       task.job_bytes->fetch_add(task.bytes);
+     return true;
+@@ -760,6 +794,8 @@ private:
+ 
+   std::array<uint8_t*, kReadWorkers> buffers_;
+   int device_;
++  UploadFn upload_ = nullptr;
++  void* upload_context_ = nullptr;
+   std::vector<std::thread> threads_;
+   std::array<hipStream_t, kReadWorkers> streams_{};
+   std::array<hipEvent_t, kReadWorkers> events_{};
+@@ -777,6 +813,8 @@ private:
+   uint64_t wake_ = 0;
+   bool stopping_ = false;
+   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
++  std::atomic<uint64_t> io_read_ns_{0}, io_upload_ns_{0}, io_bytes_{0},
++      io_tasks_{0};
+   std::atomic<uint64_t> orphaned_{0};
+ };
+ 
+@@ -947,6 +985,18 @@ struct Store::Impl {
+    * 4-6% slower on DeepSeek V4.1 Flash at a 92 GiB cache). Set per
+    * prepare. */
+   bool class_bound = true;
++  /* DS41_STEAL_CAP_GIB (ds41-strix-halo eviction study): layers of the
++   * first half may hold at most this many bytes of slots larger than their
++   * own classes (the second half's classes). Off when unset. It bounds both
++   * free slots and evictions, under either class_bound rule; the seed is
++   * not capped (seeding). */
++  bool steal_on = false;
++  uint64_t steal_cap = 0;
++  uint32_t low_cls_max = 0;  // largest class of a first-half layer
++  uint64_t stolen = 0;       // such bytes now, rescanned per tick
++  uint64_t stolen_tick = ~0ull;
++  bool seeding = false;  // seed_cache's slot allocation
++  std::vector<VictimList> victims_capped;  // per class, classes <= low_cls_max
+   std::array<uint8_t*, kReadWorkers> read_buffers{};
+   std::unique_ptr<ReadPool> readers;
+   uint64_t cache_limit = 0;
+@@ -1187,9 +1237,11 @@ struct Store::Impl {
+    * next prompt read again (2-4K-token prompts after 128-token answers
+    * 8-9% slower on DeepSeek V4.1 Flash), and plain keep values kept most of
+    * them through decode (decode +2% instead of +7%). A batch's protected
+-   * hits are handled at pop time (the protection differs per prepare). */
+-  void rebuild_victims(uint32_t own) {
+-    VictimList& list = victims[own];
++   * hits are handled at pop time (the protection differs per prepare).
++   * ds41: `hi` below the top class (the steal cap) builds the capped
++   * list, without slots of classes above `hi`. */
++  void rebuild_victims(uint32_t own, uint32_t hi = ~0u) {
++    VictimList& list = hi == ~0u ? victims[own] : victims_capped[own];
+     list.class_bound = class_bound;
+     list.entries.clear();
+     list.next = 0;
+@@ -1201,7 +1253,8 @@ struct Store::Impl {
+       for (uint32_t i = 0; i < slots.size(); ++i) {
+         const Slot& s = slots[i];
+         if (s.layer == kNoSlot ||
+-            (larger ? s.size_class <= own : s.size_class != own))
++            (larger ? s.size_class <= own || s.size_class > hi
++                    : s.size_class != own))
+           continue;
+         const Entry& e = entry(s.layer, s.expert);
+         /* Decode weighs an expert held in a larger class's slot by the
+@@ -1231,6 +1284,27 @@ struct Store::Impl {
+     std::sort(list.entries.begin(), list.entries.end(), lower);
+   }
+ 
++  bool low_layer(uint32_t layer) const { return layer < n_layer / 2; }
++  bool stolen_slot(const Slot& s) const {
++    return s.layer != kNoSlot && low_layer(s.layer) &&
++           s.size_class > low_cls_max;
++  }
++  /* The highest class `layer` may take a slot of right now (the steal cap;
++   * the top class when it is off). */
++  uint32_t class_hi(uint32_t layer) {
++    const uint32_t top = static_cast<uint32_t>(free_slots.size()) - 1;
++    if (!steal_on || seeding || !low_layer(layer))
++      return top;
++    if (stolen_tick != tick) {
++      stolen = 0;
++      for (const Slot& s : slots)
++        if (stolen_slot(s))
++          stolen += class_bytes[s.size_class];
++      stolen_tick = tick;
++    }
++    return stolen >= steal_cap ? low_cls_max : top;
++  }
++
+   /* `hits` marks the experts of `layer` the current batch found resident:
+    * its weight table points at their slots and its kernels run after the
+    * admission copies, so they are never victims. (A miss admitted earlier
+@@ -1240,16 +1314,23 @@ struct Store::Impl {
+     const uint32_t own = layer_class[layer];
+     if (free_slots[own].empty() && grow_failure[own] != tick && !grow(own))
+       grow_failure[own] = tick;
++    const uint32_t hi = class_hi(layer);
+     // Once the cache stops growing, the smallest larger free slot serves.
+-    for (uint32_t c = own; c < free_slots.size(); ++c)
++    for (uint32_t c = own; c <= hi && c < free_slots.size(); ++c)
+       if (!free_slots[c].empty()) {
+         const uint32_t slot = free_slots[c].back();
+         free_slots[c].pop_back();
++        if (steal_on && low_layer(layer) && c > low_cls_max)
++          stolen += class_bytes[c];  // the caller places `layer` in it
+         return slot;
+       }
+     if (!allow_evict)
+       return kNoSlot;
+-    return take_spare_or_evict(layer, hits);
++    const uint32_t slot = take_spare_or_evict(layer, hits);
++    if (slot != kNoSlot && steal_on && low_layer(layer) &&
++        slots[slot].size_class > low_cls_max)
++      stolen += class_bytes[slots[slot].size_class];
++    return slot;
+   }
+ 
+   /* A slot for an expert of `layer` that may displace another: a spare
+@@ -1257,7 +1338,9 @@ struct Store::Impl {
+   uint32_t take_spare_or_evict(uint32_t layer,
+                                const std::vector<uint8_t>& hits) {
+     const uint32_t own = layer_class[layer];
+-    for (uint32_t c = own; c < spare_slots.size(); ++c)
++    const uint32_t hi = class_hi(layer);
++    const bool capped = hi + 1 < spare_slots.size();
++    for (uint32_t c = own; c <= hi && c < spare_slots.size(); ++c)
+       if (!spare_slots[c].empty()) {
+         const uint32_t slot = spare_slots[c].back();
+         spare_slots[c].pop_back();
+@@ -1265,11 +1348,11 @@ struct Store::Impl {
+       }
+     bool rebuilt = false;
+     for (;;) {
+-      VictimList& list = victims[own];
++      VictimList& list = capped ? victims_capped[own] : victims[own];
+       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
+                        list.class_bound != class_bound ||
+                        list.next >= list.entries.size())) {
+-        rebuild_victims(own);
++        rebuild_victims(own, capped ? hi : ~0u);
+         rebuilt = true;
+       }
+       while (list.next < list.entries.size()) {
+@@ -1277,10 +1360,12 @@ struct Store::Impl {
+         const uint32_t victim = v.slot;
+         const Slot& s = slots[victim];
+         if (s.layer != v.layer || s.expert != v.expert || s.size_class < own ||
+-            entry(s.layer, s.expert).last != v.last ||
++            s.size_class > hi || entry(s.layer, s.expert).last != v.last ||
+             (s.layer == layer && hits[s.expert]))
+           continue;  // freed, reoccupied, used since the build, or protected
+         // The incoming expert was just used (age 0), so it outranks any victim.
++        if (steal_on && stolen_slot(s))
++          stolen -= std::min(stolen, class_bytes[s.size_class]);
+         entry(s.layer, s.expert).slot = kNoSlot;
+         slots[victim].layer = slots[victim].expert = kNoSlot;
+         return victim;
+@@ -1579,6 +1664,20 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
+   store->ranges.resize(store->class_bytes.size());
+   store->spare_slots.resize(store->class_bytes.size());
+   store->victims.resize(store->class_bytes.size());
++  store->victims_capped.resize(store->class_bytes.size());
++  if (const char* cap = std::getenv("DS41_STEAL_CAP_GIB"); cap && *cap) {
++    store->steal_on = true;
++    store->steal_cap = static_cast<uint64_t>(std::max(0.0, std::atof(cap)) *
++                                             double(1ull << 30));
++    for (uint32_t layer = 0; layer < n_layer / 2; ++layer)
++      store->low_cls_max =
++          std::max(store->low_cls_max, store->layer_class[layer]);
++    gufo::server::Logger::LogFormatted(
++        gufo::server::LogLevel::kInfo, "expert-store",
++        "steal cap: first-half layers hold at most %.2f GiB of classes above "
++        "%u",
++        double(store->steal_cap) / double(1ull << 30), store->low_cls_max);
++  }
+   store->grow_failure.assign(store->class_bytes.size(), ~0ull);
+   bool ok = true;
+   for (uint32_t i = 0; i < kReadWorkers && ok; ++i)
+@@ -1631,7 +1730,8 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
+   if (store->device_pages)
+     mem::InstallRemapBarrierDevice();
+   try {
+-    store->readers = std::make_unique<ReadPool>(store->read_buffers, device);
++    store->readers = std::make_unique<ReadPool>(
++        store->read_buffers, device, layout.upload, layout.upload_context);
+   } catch (const std::exception&) {
+     return nullptr;
+   }
+@@ -1862,6 +1962,7 @@ static bool seed_cache(Store::Impl* store) {
+   std::vector<std::vector<uint32_t>> by_layer(n_layer);
+   for (size_t i = 0; i < target; ++i)
+     by_layer[ranked[i].layer].push_back(ranked[i].expert);
++  store->seeding = true;  // ds41: the steal cap leaves the seed alone
+   for (uint32_t l = 0; l < n_layer; ++l)
+     for (uint32_t e : by_layer[l]) {
+       if (store->entry(l, e).slot != kNoSlot)
+@@ -1870,6 +1971,7 @@ static bool seed_cache(Store::Impl* store) {
+       if (slot_id != kNoSlot)
+         allocated.push_back({l, e, slot_id});
+     }
++  store->seeding = false;
+   const auto t_map = std::chrono::steady_clock::now();
+ 
+   std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_layer_alloc(
+@@ -1974,13 +2076,20 @@ uint64_t task_bytes(uint64_t offset, uint64_t left, uint64_t unit) {
+ }
+ 
+ /* Reads of `bytes` from `offset` of a file into dst, split by task_bytes:
+- * a worker reads a task whole into its pinned buffer. */
++ * a worker reads a task whole into its pinned buffer. ds41
++ * (Layout::upload): the span starts at byte `within` of piece `piece` of
++ * `layer` and may run on into the same piece of the following experts
++ * (`piece_bytes` each); every task records where it starts. */
+ void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
+                   uint64_t offset, uint64_t bytes, uint8_t* dst,
+-                  std::vector<ReadTask>& tasks, uint64_t unit) {
++                  std::vector<ReadTask>& tasks, uint64_t unit, uint32_t layer,
++                  uint32_t piece, uint64_t within, uint64_t piece_bytes) {
+   for (uint64_t done = 0; done < bytes;) {
+     const uint64_t n = task_bytes(offset + done, bytes - done, unit);
+     tasks.push_back({file, direct, offset + done, n, dst + done});
++    tasks.back().layer = layer;
++    tasks.back().piece = piece;
++    tasks.back().within = (within + done) % piece_bytes;
+     done += n;
+   }
+ }
+@@ -1996,13 +2105,15 @@ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
+   const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
+   const TailSource& t = store->tail[layer][p];
+   if (!platform::FileValid(store->tail_file) || !t.stride) {
+-    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit);
++    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit,
++                 layer, p, 0, src.bytes);
+     return;
+   }
+-  append_reads(src.file, src.direct, offset, t.cut, dst, tasks, unit);
++  append_reads(src.file, src.direct, offset, t.cut, dst, tasks, unit, layer,
++               p, 0, src.bytes);
+   append_reads(store->tail_file, store->tail_direct,
+                t.first + (uint64_t)e * t.stride, src.bytes - t.cut, dst + t.cut,
+-               tasks, unit);
++               tasks, unit, layer, p, t.cut, src.bytes);
+ }
+ 
+ /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
+@@ -2048,7 +2159,8 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
+         ++e;
+       append_reads(src[p].file, src[p].direct,
+                    src[p].offset + (uint64_t)first * src[p].bytes,
+-                   (e - first) * src[p].bytes, dst, tasks, unit);
++                   (e - first) * src[p].bytes, dst, tasks, unit, layer, p, 0,
++                   src[p].bytes);
+     }
+     for (uint32_t e = 0; e < n_expert; ++e)
+       if (base_of[e])
+@@ -2736,6 +2848,22 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+                : 0.0,
+         static_cast<double>(s.cache_bytes) / kGiB,
+         static_cast<unsigned long long>(tokens));
++    {
++      // ds41: the readers' worker time (reads, uploads) per token.
++      uint64_t rn = 0, un = 0, by = 0, tk = 0;
++      store->readers->TakeIo(&rn, &un, &by, &tk);
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kInfo, tag,
++          "expert io interval: %llu reads, %.2f MiB each, worker time "
++          "%.2f ms read + %.2f ms upload per token, %.2f GB/s per read, "
++          "%.2f GB/s upload",
++          static_cast<unsigned long long>(tk),
++          tk ? static_cast<double>(by) / tk / (1u << 20) : 0.0,
++          tokens ? static_cast<double>(rn) / tokens / 1e6 : 0.0,
++          tokens ? static_cast<double>(un) / tokens / 1e6 : 0.0,
++          rn ? static_cast<double>(by) / static_cast<double>(rn) : 0.0,
++          un ? static_cast<double>(by) / static_cast<double>(un) : 0.0);
++    }
+     store->logged_stats = s;
+     store->logged_tokens = store->stats.tokens;
+   }
+diff --git a/src/runtime/hip/expert_stream/store.hpp b/src/runtime/hip/expert_stream/store.hpp
+index cb0af9f..f6f1b2a 100644
+--- a/src/runtime/hip/expert_stream/store.hpp
++++ b/src/runtime/hip/expert_stream/store.hpp
+@@ -54,6 +54,16 @@ struct Layout {
+    * expert; the values read there must not affect results. */
+   uint32_t read_margin_bytes = 0;
+   std::vector<std::vector<Piece>> layers;  // [layer][piece]
++  /* ds41 (expert repack): when set, every read lands through
++   * this call instead of a plain copy. `src` (host-mapped pinned memory) holds
++   * bytes [within, within + bytes) of piece `piece` of `layer`, continuing into
++   * the same piece of the following experts when a read spans several (their
++   * destinations follow at that piece's size); `dst` is where byte `within`
++   * goes. The call queues its work on `stream` and returns 0 on success. */
++  int (*upload)(void* context, uint32_t layer, uint32_t piece, const void* src,
++                uint64_t within, uint64_t bytes, uint8_t* dst,
++                hipStream_t stream) = nullptr;
++  void* upload_context = nullptr;
+ };
+ 
+ /* How the cache sizes itself and evicts. The defaults are the values
+diff --git a/src/runtime/sched/policy.cpp b/src/runtime/sched/policy.cpp
+index be8c32f..04871c7 100644
+--- a/src/runtime/sched/policy.cpp
++++ b/src/runtime/sched/policy.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "src/runtime/sched/policy.hpp"
+ 
+ #include <algorithm>
+@@ -6,6 +7,21 @@
+ #include <tuple>
+ 
+ namespace gufo::sched {
++namespace {
++/* ds41: GUFO_WIDE_WHEN_IDLE=1 lets a long prompt that runs alone take the
++ * runner's widest pass even while a free session could admit an arrival
++ * (gufo 0.42.0 caps it at pass_tokens then, so --sessions 2 never runs the
++ * DeepSeek engine's wide passes). A short prompt that is already waiting
++ * still splits the pass (peer_waiting). */
++bool WideWhenIdle() {
++  static const bool on = [] {
++    const char* v = std::getenv("GUFO_WIDE_WHEN_IDLE");
++    return v && *v == '1';
++  }();
++  return on;
++}
++}  // namespace
++
+ 
+ Policy::Policy(PolicyOptions options) : options_(options) {
+   if (options_.unit_tokens == 0)
+@@ -130,7 +146,8 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
+   std::optional<std::size_t> max_tokens;
+   if (options_.incremental_prefill && peer_waiting)
+     max_tokens = options_.unit_tokens;
+-  else if (options_.incremental_prefill && queues.admission_open)
++  else if (options_.incremental_prefill && queues.admission_open &&
++           !WideWhenIdle())
+     max_tokens = options_.profile.pass_tokens;
+   return PrefillWork{
+       .request = next, .peer_waiting = peer_waiting, .max_tokens = max_tokens};

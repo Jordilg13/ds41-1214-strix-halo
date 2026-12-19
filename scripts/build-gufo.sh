@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build the patched gufo from source:
+#   clone gufo v0.43.0 -> apply patches/gufo-0.43.0-ds41.patch -> compile for gfx1151 in a nixos/nix container.
+# The toolchain (~19 GB, ROCm 10.1 from gufo's binary cache) is kept in a docker volume, so rebuilds are quick.
+# No GPU is needed to compile. Output: dist/gufo (runs inside the official gufo-runtime:0.43.0 image).
+#   DS41_NIX_VOLUME  docker volume for /nix        [ds41-nix]
+#   DS41_BUILD_DIR   where the source is cloned     [<repo>/.build]
+#   DS41_BUILD_JOBS  parallel compile jobs          [half the CPUs]
+#   DS41_BUILD_MEM   container memory limit         [16g]
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+source "$ROOT/lib/defaults.sh"
+ENGINE="${DS41_ENGINE:-$(command -v docker >/dev/null && echo docker || echo podman)}"
+WORK="${DS41_BUILD_DIR:-$ROOT/.build}"
+VOL="${DS41_NIX_VOLUME:-ds41-nix}"
+JOBS="${DS41_BUILD_JOBS:-$(( $(nproc) / 2 ))}"
+MEM="${DS41_BUILD_MEM:-16g}"
+PATCH="$ROOT/patches/gufo-0.43.0-ds41.patch"
+SRC="$WORK/gufo"
+command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
+
+mkdir -p "$WORK" "$ROOT/dist"
+if [ ! -d "$SRC/.git" ]; then
+  echo "==> cloning gufo $GUFO_TAG"
+  git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$GUFO_TAG" "$GUFO_GIT" "$SRC"
+fi
+got=$(git -C "$SRC" rev-parse HEAD)
+[ "$got" = "$GUFO_COMMIT" ] || { echo "gufo checkout is $got, expected $GUFO_COMMIT ($GUFO_TAG)" >&2; exit 1; }
+if git -C "$SRC" apply --reverse --check "$PATCH" 2>/dev/null; then
+  echo "==> patch already applied"
+else
+  echo "==> applying $(basename "$PATCH")"
+  git -C "$SRC" apply "$PATCH"
+fi
+
+echo "==> compiling in nixos/nix (volume $VOL, $JOBS jobs, memory $MEM); the first run downloads the toolchain"
+"$ENGINE" run --rm --memory "$MEM" -v "$VOL:/nix" -v "$SRC:/src" -w /src \
+  -e JOBS="$JOBS" -e VER="$DS41_VERSION" -e HUID="$(id -u)" -e HGID="$(id -g)" docker.io/nixos/nix:latest sh -c '
+  set -e
+  printf "[safe]\n\tdirectory = *\n" > /root/.gitconfig
+  nix --extra-experimental-features "nix-command flakes" --accept-flake-config develop .#release -c bash -c "
+    set -e
+    if [ ! -f build/ds41/build.ninja ]; then
+      cmake -S . -B build/ds41 -G Ninja \$(echo \$cmakeFlags | tr \" \" \"\\n\" | grep -v -E \"SDK_INSTALL|HIP_ARCH|RELEASE_VERSION\") \
+        -DGUFO_RELEASE_VERSION=\$VER -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_HIP_STANDARD_LIBRARIES=\"-lstdc++ -lm\"
+    fi
+    nice -n 10 ninja -C build/ds41 -j\$JOBS gufo
+  "
+  chown -R "$HUID:$HGID" /src
+'
+install -m 755 "$SRC/build/ds41/gufo" "$ROOT/dist/gufo"
+echo "==> dist/gufo  sha256 $(sha256sum "$ROOT/dist/gufo" | cut -d" " -f1)"

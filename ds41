@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# ds41 — run DeepSeek-V4.1-Flash-1214 (Unsloth UD-IQ1_M) on one 128 GB AMD Strix Halo,
+# with routed experts streamed from the SSD by a patched gufo 0.43.0.
+#
+#   ./ds41 doctor      check the host (GPU, memory, kernel settings, disk, container engine)
+#   ./ds41 install     doctor + download weights + build the runtime image + write the config
+#   ./ds41 start       run the server in the background (OpenAI API on 127.0.0.1:8000 by default)
+#   ./ds41 smoke       text, tool-call and image requests against the running server
+#   ./ds41 help        everything else
+set -euo pipefail
+
+DS41_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=lib/defaults.sh
+source "$DS41_ROOT/lib/defaults.sh"
+
+DS41_CONF="${DS41_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/ds41/ds41.conf}"
+[ -f "$DS41_CONF" ] && source "$DS41_CONF"
+
+# ---- configuration (override in $DS41_CONF or the environment) -------------------------------------
+DS41_MODELS_DIR="${DS41_MODELS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/ds41/models}"
+DS41_CACHE_DIR="${DS41_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ds41}"
+DS41_HOST="${DS41_HOST:-127.0.0.1}"            # 0.0.0.0 to serve your LAN (no auth: firewall it)
+DS41_PORT="${DS41_PORT:-8000}"
+DS41_MODEL_NAME="${DS41_MODEL_NAME:-deepseek-v4.1-flash}"
+DS41_CONTEXT="${DS41_CONTEXT:-262144}"
+DS41_EXPERT_CACHE_GIB="${DS41_EXPERT_CACHE_GIB:-auto}"
+DS41_RAM_FLOOR_GIB="${DS41_RAM_FLOOR_GIB:-8}"  # RAM left free for the OS at the worst moment (auto sizing)
+DS41_PROMPT_RAM_GIB="${DS41_PROMPT_RAM_GIB:-1}"
+DS41_PROMPT_DISK_GIB="${DS41_PROMPT_DISK_GIB:-16}"
+DS41_DSPARK="${DS41_DSPARK:-1}"                # speculative decoding with the DSpark drafter (lossless)
+DS41_VISION="${DS41_VISION:-1}"                # image input (mmproj)
+DS41_LEVERS="${DS41_LEVERS:-on}"               # off = the same binary behaves like stock gufo 0.43.0
+DS41_ENGINE="${DS41_ENGINE:-}"                 # docker | podman (auto)
+DS41_EXTRA_ARGS="${DS41_EXTRA_ARGS:-}"         # extra `gufo serve llm` flags
+DS41_EXTRA_ENV="${DS41_EXTRA_ENV:-}"           # extra KEY=VALUE environment for the server, space-separated
+DS41_SAMPLED_CUT="${DS41_SAMPLED_CUT:-1}"      # 0 = seed-reproducible sampled decoding (upstream fixed draft cut)
+DS41_HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
+
+GIB=1073741824
+SHARD1="UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"
+MMPROJ="mmproj-BF16.gguf"
+DRAFTER="DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+
+# ---- output helpers ----------------------------------------------------------------------------------
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; RD=$'\e[31m'; N=$'\e[0m'; else B=; G=; Y=; RD=; N=; fi
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
+ok()   { printf '  %sPASS%s  %s\n' "$G" "$N" "$*"; }
+warn() { printf '  %sWARN%s  %s\n' "$Y" "$N" "$*"; WARNS=$((WARNS + 1)); }
+bad()  { printf '  %sFAIL%s  %s\n' "$RD" "$N" "$*"; FAILS=$((FAILS + 1)); }
+die()  { printf '%serror:%s %s\n' "$RD" "$N" "$*" >&2; exit 1; }
+WARNS=0; FAILS=0
+
+engine() {
+  if [ -n "$DS41_ENGINE" ]; then echo "$DS41_ENGINE"; return; fi
+  if command -v docker >/dev/null 2>&1; then echo docker; elif command -v podman >/dev/null 2>&1; then echo podman
+  else echo none; fi
+}
+E() { local e; e=$(engine); [ "$e" = none ] && die "no docker or podman found"; "$e" "$@"; }
+
+gib_of_kib() { awk -v k="$1" 'BEGIN{printf "%.1f", k/1048576}'; }
+meminfo() { awk -v f="$1:" '$1==f{print $2}' /proc/meminfo; }   # kB
+
+gpu_dev() {   # sysfs device dir of the Radeon 8060S (the card that reports GTT)
+  local c; for c in /sys/class/drm/card*/device; do
+    [ -f "$c/mem_info_gtt_total" ] && [ "$(cat "$c/vendor" 2>/dev/null)" = 0x1002 ] && { echo "$c"; return; }
+  done
+}
+gfx_targets() { grep -h gfx_target_version /sys/class/kfd/kfd/topology/nodes/*/properties 2>/dev/null | awk '{print $2}' | grep -v '^0$' || true; }
+
+# Expert cache size. Measured on a headless 128 GB box: with everything on (DSpark, vision, 256K context,
+# 8K-row prompt passes, 1 GiB prompt cache) the server uses ~17.2 GiB + drafter 4.75 + vision 1.0 besides
+# the expert cache at its worst moment. The cache gets the rest of MemAvailable minus DS41_RAM_FLOOR_GIB.
+auto_cache_gib() {
+  local avail_kib over cache gtt_gib
+  avail_kib=$(meminfo MemAvailable)
+  over=17.2
+  [ "$DS41_DSPARK" = 1 ] && over=$(awk -v o="$over" 'BEGIN{print o + 4.75}')
+  [ "$DS41_VISION" = 1 ] && over=$(awk -v o="$over" 'BEGIN{print o + 1.0}')
+  cache=$(awk -v a="$avail_kib" -v o="$over" -v f="$DS41_RAM_FLOOR_GIB" 'BEGIN{c=int(a/1048576 - o - f); if (c > 92) c = 92; print c}')
+  local dev; dev=$(gpu_dev)
+  if [ -n "$dev" ]; then   # the GPU can only map GTT: keep the cache under it, with the other GPU residents
+    gtt_gib=$(awk -v b="$(cat "$dev/mem_info_gtt_total")" -v o="$over" 'BEGIN{print int(b/2^30 - o)}')
+    [ "$cache" -gt "$gtt_gib" ] && cache=$gtt_gib
+  fi
+  echo "$cache"
+}
+cache_gib() { if [ "$DS41_EXPERT_CACHE_GIB" = auto ]; then auto_cache_gib; else echo "$DS41_EXPERT_CACHE_GIB"; fi; }
+
+# ---- doctor ------------------------------------------------------------------------------------------
+cmd_doctor() {
+  step "Host check"
+  local k; k=$(uname -r)
+  if [ "$(printf '%s\n6.18.4\n' "${k%%-*}" | sort -V | head -1)" = 6.18.4 ]; then ok "kernel $k"
+  else warn "kernel $k: gufo is tested on Linux >= 6.18.4"; fi
+
+  if gfx_targets | grep -q '^110501$'; then ok "GPU gfx1151 (Radeon 8060S, Ryzen AI Max+ 395 class)"
+  else bad "no gfx1151 GPU found in /sys/class/kfd (targets: $(gfx_targets | tr '\n' ' ')). This recipe is for Strix Halo only."; fi
+  [ -e /dev/kfd ] && ok "/dev/kfd present" || bad "/dev/kfd missing: is the amdgpu driver loaded?"
+
+  local mt; mt=$(meminfo MemTotal)
+  if [ "$mt" -ge $((118 * 1048576)) ]; then ok "RAM visible to Linux: $(gib_of_kib "$mt") GiB"
+  else bad "RAM visible to Linux: $(gib_of_kib "$mt") GiB; needs a 128 GB box with the BIOS GPU carve-out at 512 MB (see docs/HOST-SETUP.md)"; fi
+
+  local dev; dev=$(gpu_dev)
+  if [ -n "$dev" ]; then
+    local vram gtt; vram=$(( $(cat "$dev/mem_info_vram_total") >> 20 )); gtt=$(( $(cat "$dev/mem_info_gtt_total") >> 30 ))
+    if [ "$vram" -le 4096 ]; then ok "BIOS GPU carve-out (UMA frame buffer): ${vram} MiB"
+    else bad "BIOS GPU carve-out is ${vram} MiB: set the UMA frame buffer to 512 MB in the BIOS, the expert cache lives in GTT (docs/HOST-SETUP.md)"; fi
+    if [ "$gtt" -ge 110 ]; then ok "GTT (GPU-mappable system RAM): ${gtt} GiB"
+    else bad "GTT is only ${gtt} GiB: add 'amdgpu.gttsize=121539 ttm.pages_limit=31113984' to the kernel command line (docs/HOST-SETUP.md)"; fi
+  else bad "no AMD GPU with GTT counters in /sys/class/drm"; fi
+
+  local cma; cma=$(meminfo CmaTotal); cma=${cma:-0}
+  if [ "$cma" -gt 1048576 ]; then warn "$(gib_of_kib "$cma") GiB reserved as CMA (e.g. kexec handover, 'kho'): GPU buffers cannot use it; consider 'kho=off' or a smaller cma=. Lower DS41_EXPERT_CACHE_GIB if the server runs out of memory"
+  else ok "no large CMA reserve"; fi
+
+  local e; e=$(engine)
+  if [ "$e" = none ]; then bad "no container engine: install docker (recommended) or podman"
+  elif E info >/dev/null 2>&1; then ok "container engine: $e"
+  else bad "$e is installed but '$e info' fails: add your user to the docker group or start the daemon"; fi
+
+  if E ps --format '{{.Names}}' 2>/dev/null | grep -qx "$DS41_CONTAINER"; then ok "port $DS41_PORT: used by the running ds41 server"
+  elif command -v ss >/dev/null && ss -ltnH "sport = :$DS41_PORT" 2>/dev/null | grep -q .; then
+    bad "port $DS41_PORT is already in use by another program: set DS41_PORT in $DS41_CONF"
+  else ok "port $DS41_PORT is free"; fi
+
+  mkdir -p "$DS41_MODELS_DIR" 2>/dev/null || true
+  local need have
+  need=$(awk -F'\t' -v d="$DS41_MODELS_DIR" '!/^#/ && NF>=7 { f=d"/"$7; cmd="stat -Lc %s \"" f "\" 2>/dev/null"; s=0; cmd | getline s; close(cmd); if (s+0 != $5+0) t+=$5 } END{print int(t/2^30)}' "$DS41_ROOT/lib/manifest.tsv")
+  have=$(df -BG --output=avail "$DS41_MODELS_DIR" 2>/dev/null | tail -1 | tr -dc 0-9)
+  if [ "${have:-0}" -ge $((need + 20)) ]; then ok "disk: ${have} GiB free in $DS41_MODELS_DIR, ${need} GiB still to download"
+  else bad "disk: ${have:-?} GiB free in $DS41_MODELS_DIR, needs ${need} GiB + 20 GiB headroom (set DS41_MODELS_DIR)"; fi
+
+  local src blk model rot
+  src=$(df --output=source "$DS41_MODELS_DIR" 2>/dev/null | tail -1)
+  blk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -1); blk=${blk:-$(basename "$src")}
+  model=$(cat "/sys/block/$blk/device/model" 2>/dev/null | xargs || true)
+  rot=$(cat "/sys/block/$blk/queue/rotational" 2>/dev/null || echo 0)
+  if [ "$rot" = 1 ]; then bad "the models dir is on a spinning disk ($blk): experts are streamed during decoding, use an NVMe SSD"
+  else ok "models on $blk ${model:+($model)}: decode speed depends on this SSD's random-read speed (docs/HOST-SETUP.md)"; fi
+
+  local c; c=$(auto_cache_gib)
+  if [ "$c" -ge 70 ]; then ok "expert cache (auto, from MemAvailable now): ${c} GiB"
+  elif [ "$c" -ge 40 ]; then warn "expert cache (auto) only ${c} GiB: close other memory users (browsers, other models) for more speed"
+  else bad "expert cache (auto) would be ${c} GiB: free memory first (a desktop session or another model is using it)"; fi
+
+  printf '\n%s%d fail, %d warn%s\n' "$B" "$FAILS" "$WARNS" "$N"
+  [ "$FAILS" -eq 0 ]
+}
+
+# ---- download ----------------------------------------------------------------------------------------
+sha_ok() { [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]; }
+
+cmd_download() {
+  local verify=1; [ "${1:-}" = --no-verify ] && verify=0
+  command -v curl >/dev/null || die "curl is required"
+  mkdir -p "$DS41_MODELS_DIR"
+  step "Weights -> $DS41_MODELS_DIR (resumable; re-run after an interruption)"
+  local auth=(); [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+  local key repo rev path size sha dest f cur
+  while IFS=$'\t' read -r key repo rev path size sha dest; do
+    case "$key" in ''|\#*) continue ;; esac
+    f="$DS41_MODELS_DIR/$dest"; mkdir -p "$(dirname "$f")"
+    cur=$(stat -Lc %s "$f" 2>/dev/null || echo 0)
+    if [ "$cur" = "$size" ]; then
+      say "  $key: present ($(awk -v s="$size" 'BEGIN{printf "%.1f GB", s/1e9}'))"
+    else
+      say "  $key: downloading $(awk -v s="$size" 'BEGIN{printf "%.1f GB", s/1e9}') from $repo"
+      [ -f "$f" ] && [ ! -f "$f.part" ] && mv "$f" "$f.part"
+      curl -L --fail --retry 30 --retry-delay 10 --retry-all-errors -C - "${auth[@]}" -# \
+        -o "$f.part" "$DS41_HF_ENDPOINT/$repo/resolve/$rev/$path"
+      [ "$(stat -c %s "$f.part")" = "$size" ] || die "$key: size mismatch after download; run again to resume"
+      mv "$f.part" "$f"; cur=$size
+      [ "$verify" = 1 ] || continue
+      printf '  %s: checking sha256 ... ' "$key"
+      if sha_ok "$f" "$sha"; then say ok; : > "$f.sha256-ok"; else die "$key: sha256 mismatch; delete $f and run again"; fi
+      continue
+    fi
+    if [ "$verify" = 1 ] && [ ! -f "$f.sha256-ok" ]; then
+      printf '  %s: checking sha256 ... ' "$key"
+      if sha_ok "$f" "$sha"; then say ok; : > "$f.sha256-ok"; else die "$key: sha256 mismatch; delete $f and run again"; fi
+    fi
+  done < "$DS41_ROOT/lib/manifest.tsv"
+  say "  all weights present"
+}
+
+# ---- binary + image ----------------------------------------------------------------------------------
+cmd_build() { bash "$DS41_ROOT/scripts/build-gufo.sh" "$@"; }
+
+fetch_binary() {
+  local bin="$DS41_ROOT/dist/gufo"
+  if [ -f "$bin" ]; then say "  using $bin ($(sha256sum "$bin" | cut -c1-16)…)"; return; fi
+  mkdir -p "$DS41_ROOT/dist"
+  case "$DS41_GITHUB_REPO" in CHANGE-ME/*)
+    say "  no prebuilt binary configured (DS41_GITHUB_REPO is unset in lib/defaults.sh): building from source"
+    cmd_build; return ;;
+  esac
+  say "  downloading the patched gufo binary: $DS41_BINARY_URL"
+  if ! curl -L --fail --retry 5 -# -o "$bin.part" "$DS41_BINARY_URL"; then
+    rm -f "$bin.part"; say "  download failed: building from source instead"; cmd_build; return
+  fi
+  if [ -n "$DS41_BINARY_SHA256" ] && ! sha_ok "$bin.part" "$DS41_BINARY_SHA256"; then rm -f "$bin.part"; die "binary sha256 mismatch"; fi
+  mv "$bin.part" "$bin"; chmod +x "$bin"
+}
+
+cmd_image() {
+  step "Runtime image $DS41_IMAGE"
+  fetch_binary
+  E pull "$GUFO_BASE_IMAGE"
+  local ctx; ctx=$(mktemp -d); trap 'rm -rf "$ctx"' RETURN
+  cp "$DS41_ROOT/image/Dockerfile" "$ctx/"; cp "$DS41_ROOT/dist/gufo" "$ctx/gufo"
+  E build --build-arg "BASE=$GUFO_BASE_IMAGE" -t "$DS41_IMAGE" "$ctx"
+  E run --rm "$DS41_IMAGE" --version
+}
+
+write_conf() {
+  [ -f "$DS41_CONF" ] && { say "  config kept: $DS41_CONF"; return; }
+  mkdir -p "$(dirname "$DS41_CONF")"
+  sed -e "s#@MODELS@#$DS41_MODELS_DIR#" -e "s#@CACHE@#$DS41_CACHE_DIR#" "$DS41_ROOT/config/ds41.conf.example" > "$DS41_CONF"
+  say "  wrote $DS41_CONF"
+}
+
+cmd_install() {
+  local force=0; [ "${1:-}" = --force ] && force=1
+  if ! cmd_doctor; then
+    [ "$force" = 1 ] || die "fix the FAIL lines above (or re-run with --force to install anyway)"
+  fi
+  cmd_download
+  cmd_image
+  step "Config"; write_conf
+  step "Done"
+  say "  start:  $DS41_ROOT/ds41 start     (first load takes 1-3 min)"
+  say "  test:   $DS41_ROOT/ds41 smoke"
+  say "  API:    http://$DS41_HOST:$DS41_PORT/v1   model \"$DS41_MODEL_NAME\""
+}
+
+# ---- run ---------------------------------------------------------------------------------------------
+lever_env() {
+  if [ "$DS41_LEVERS" = off ]; then
+    printf '%s\n' DS41_EXPERT_REPACK=0 DS41_GEMV_SS2=0
+  else
+    printf '%s\n' GUFO_WIDE_WHEN_IDLE=1 DS41_WIDE_BATCH=8192 DS41_WIDE_MIN=2049 GUFO_WIDE_KEEP=1 \
+      DS41_STEAL_CAP_GIB=3 "DS41_SAMPLED_CUT=$DS41_SAMPLED_CUT"
+  fi
+  local kv; for kv in $DS41_EXTRA_ENV; do printf '%s\n' "$kv"; done
+}
+
+container_args() {   # shared by serve and bench
+  local a=(--init --device /dev/kfd --device /dev/dri --security-opt seccomp=unconfined --ipc host
+           --ulimit memlock=-1:-1 -v "$DS41_MODELS_DIR:/models:ro" -v "$DS41_CACHE_DIR:/cache"
+           -e HOME=/cache/home -e HF_HUB_OFFLINE=1)
+  local g; for g in $(stat -c %g /dev/kfd /dev/dri/renderD* 2>/dev/null | sort -u); do a+=(--group-add "$g"); done
+  if [ "$(engine)" = podman ]; then a+=(--group-add keep-groups --userns keep-id); else a+=(--user "$(id -u):$(id -g)"); fi
+  local v; while read -r v; do [ -n "$v" ] && a+=(-e "$v"); done < <(lever_env)
+  printf '%s\0' "${a[@]}"
+}
+
+serve_flags() {
+  local c; c=$(cache_gib)
+  [ "$c" -ge 16 ] || die "expert cache would be ${c} GiB: free memory or set DS41_EXPERT_CACHE_GIB"
+  local f=(serve llm "--model=/models/$SHARD1" "--served-model-name=$DS41_MODEL_NAME" --stream-experts
+           "--expert-cache-bytes=$((c * GIB))" "--cache-ram-bytes=$((DS41_PROMPT_RAM_GIB * GIB))"
+           --cache-disk=/cache/prompts "--cache-disk-bytes=$((DS41_PROMPT_DISK_GIB * GIB))"
+           "--context=$DS41_CONTEXT" --sessions=1 --host=0.0.0.0 --port=8000)
+  [ "$DS41_VISION" = 1 ] && f+=("--mmproj=/models/$MMPROJ")
+  [ "$DS41_DSPARK" = 1 ] && f+=(--speculative=dspark "--dspark-model=/models/$DRAFTER")
+  # shellcheck disable=SC2206
+  [ -n "$DS41_EXTRA_ARGS" ] && f+=($DS41_EXTRA_ARGS)
+  printf '%s\0' "${f[@]}"
+}
+
+preflight_run() {
+  [ -f "$DS41_MODELS_DIR/$SHARD1" ] || die "weights not found in $DS41_MODELS_DIR: run ./ds41 download"
+  E image inspect "$DS41_IMAGE" >/dev/null 2>&1 || die "image $DS41_IMAGE missing: run ./ds41 image"
+  mkdir -p "$DS41_CACHE_DIR/prompts" "$DS41_CACHE_DIR/home"
+  if E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER"; then die "already running (./ds41 stop first)"; fi
+  E rm -f "$DS41_CONTAINER" >/dev/null 2>&1 || true
+}
+
+run_server() {   # $1 = -d (background) or -i (foreground)
+  preflight_run
+  local ca=() sf=()
+  mapfile -d '' ca < <(container_args); mapfile -d '' sf < <(serve_flags)
+  say "expert cache $(cache_gib) GiB · DSpark $DS41_DSPARK · vision $DS41_VISION · levers $DS41_LEVERS · http://$DS41_HOST:$DS41_PORT/v1"
+  if [ "$1" = -d ]; then
+    E run -d --name "$DS41_CONTAINER" --restart unless-stopped "${ca[@]}" -p "$DS41_HOST:$DS41_PORT:8000" \
+      "$DS41_IMAGE" "${sf[@]}" >/dev/null
+    say "started; waiting for /ready (first load 1-3 min) ..."
+    local i; for i in $(seq 1 300); do
+      curl -sf -m 2 "http://127.0.0.1:$DS41_PORT/ready" >/dev/null 2>&1 && { say "ready after ~$((i * 2)) s"; return; }
+      E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER" || { E logs --tail 40 "$DS41_CONTAINER" 2>&1; die "server exited"; }
+      sleep 2
+    done
+    die "not ready after 10 min: ./ds41 logs"
+  else
+    exec "$(engine)" run --rm -i --name "$DS41_CONTAINER" "${ca[@]}" -p "$DS41_HOST:$DS41_PORT:8000" "$DS41_IMAGE" "${sf[@]}"
+  fi
+}
+
+cmd_stop()   { E stop -t 60 "$DS41_CONTAINER" >/dev/null 2>&1 || true; E rm -f "$DS41_CONTAINER" >/dev/null 2>&1 || true; say stopped; }
+cmd_logs()   { E logs "${@:---tail=200}" "$DS41_CONTAINER"; }
+cmd_status() {
+  if E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER"; then
+    say "running · $(curl -sf -m 2 "http://127.0.0.1:$DS41_PORT/ready" >/dev/null && echo ready || echo loading) · http://$DS41_HOST:$DS41_PORT/v1"
+    E logs "$DS41_CONTAINER" 2>&1 | grep 'expert cache interval' | tail -1 | sed 's/.*interval: /  last expert-cache interval: /' || true
+  else say "not running"; fi
+  awk '/MemAvailable/{printf "  MemAvailable %.1f GiB\n", $2/1048576}' /proc/meminfo
+}
+
+cmd_config() {
+  say "config file      $DS41_CONF $( [ -f "$DS41_CONF" ] || echo '(not written yet)')"
+  say "models dir       $DS41_MODELS_DIR"
+  say "cache dir        $DS41_CACHE_DIR"
+  say "image            $DS41_IMAGE (base $GUFO_BASE_IMAGE)"
+  say "expert cache     $(cache_gib) GiB ($DS41_EXPERT_CACHE_GIB; floor $DS41_RAM_FLOOR_GIB GiB)"
+  say "endpoint         http://$DS41_HOST:$DS41_PORT/v1  model $DS41_MODEL_NAME"
+  say "DSpark $DS41_DSPARK · vision $DS41_VISION · context $DS41_CONTEXT · levers $DS41_LEVERS"
+  say "lever env:       $(lever_env | tr '\n' ' ')"
+}
+
+cmd_smoke() { python3 "$DS41_ROOT/scripts/smoke.py" "http://127.0.0.1:$DS41_PORT" "$DS41_MODEL_NAME" "$@"; }
+
+cmd_bench() {   # gufo's own pp/tg bench (repeats one text: compute-bound, optimistic for streamed experts)
+  E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER" && die "stop the server first (./ds41 stop): the bench needs the whole GPU"
+  [ -f "$DS41_MODELS_DIR/$SHARD1" ] || die "weights missing"
+  mkdir -p "$DS41_CACHE_DIR/home"
+  local ca=(); mapfile -d '' ca < <(container_args)
+  local c; c=$(cache_gib)
+  local b=(bench -m "/models/$SHARD1" --stream-experts --expert-cache-bytes "$((c * GIB))" -p 2048 -n 128 -d 0,8192,32768 -r 2)
+  [ "$DS41_DSPARK" = 1 ] && b+=(--speculative dspark --dspark-model "/models/$DRAFTER")
+  say "gufo bench, expert cache ${c} GiB, DSpark $DS41_DSPARK, levers $DS41_LEVERS"
+  E run --rm "${ca[@]}" "$DS41_IMAGE" "${b[@]}" "$@"
+}
+
+cmd_uninstall() {
+  cmd_stop
+  E rmi "$DS41_IMAGE" 2>/dev/null || true
+  say "removed the container and image. Weights are kept in $DS41_MODELS_DIR (delete them yourself: ~240 GiB)."
+}
+
+usage() {
+  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<EOF
+
+Commands:
+  doctor              check the host; exits non-zero on a FAIL
+  install [--force]   doctor, download, image, write $DS41_CONF
+  download [--no-verify]  fetch the pinned weights (~256 GB, resumable, sha256-checked)
+  image               fetch (or build) the patched binary and build $DS41_IMAGE
+  build               compile the patched gufo from source in a nix container -> dist/gufo
+  release             (maintainer) pin dist/gufo's sha256 and print the GitHub release command
+  start | stop | status | logs [-f]
+  serve               run in the foreground (Ctrl-C stops)
+  smoke               quick API test: text, tool call, image
+  bench [gufo bench flags]  gufo's pp2048/tg128 bench (stop the server first)
+  config              print the effective configuration
+  uninstall           remove the container and image (keeps the weights)
+EOF
+}
+
+case "${1:-help}" in
+  doctor) cmd_doctor ;;
+  install) shift; cmd_install "$@" ;;
+  download) shift; cmd_download "$@" ;;
+  image) cmd_image ;;
+  build) shift; cmd_build "$@" ;;
+  release) bash "$DS41_ROOT/scripts/release.sh" ;;
+  start) run_server -d ;;
+  serve) run_server -i ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  logs) shift; cmd_logs "$@" ;;
+  smoke) shift; cmd_smoke "$@" ;;
+  bench) shift; cmd_bench "$@" ;;
+  config) cmd_config ;;
+  uninstall) cmd_uninstall ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

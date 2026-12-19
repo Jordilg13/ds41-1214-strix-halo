@@ -1,0 +1,17 @@
+# ds41 configuration (sourced by ./ds41). Every line is optional; defaults in brackets.
+DS41_MODELS_DIR="@MODELS@"        # where the ~256 GB of weights live; put it on your fastest NVMe
+DS41_CACHE_DIR="@CACHE@"          # prompt (KV) disk cache, 16 GiB by default
+DS41_HOST=127.0.0.1               # [127.0.0.1] 0.0.0.0 serves your LAN; the API has no auth, firewall it
+DS41_PORT=8000                    # [8000]
+DS41_MODEL_NAME=deepseek-v4.1-flash
+DS41_EXPERT_CACHE_GIB=auto        # [auto] = MemAvailable at start - ~23 GiB - DS41_RAM_FLOOR_GIB, max 92
+DS41_RAM_FLOOR_GIB=8              # [8] RAM kept free for the OS; raise it on a desktop with a browser open
+DS41_PROMPT_RAM_GIB=1             # [1] RAM prompt cache; the memory is worth more in the expert cache
+DS41_PROMPT_DISK_GIB=16           # [16]
+DS41_CONTEXT=262144               # [262144]
+DS41_DSPARK=1                     # [1] DSpark speculative decoding (lossless); 0 frees ~4.7 GiB for the cache
+DS41_VISION=1                     # [1] image input; 0 frees ~1 GiB
+DS41_LEVERS=on                    # [on] off = stock gufo 0.43.0 behaviour with the same binary (A/B)
+DS41_SAMPLED_CUT=1                # [1] 0 = seed-reproducible sampled decoding (gufo fixed draft cut)
+#DS41_ENGINE=docker               # docker | podman
+#DS41_EXTRA_ARGS=""               # extra `gufo serve llm` flags
