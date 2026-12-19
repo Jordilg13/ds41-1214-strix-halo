@@ -5,7 +5,7 @@ model served from a mini PC, with vision, tool calls, thinking and 256K context,
 coding-agent workload and **~900 tokens/s** on long prompts.
 
 It is a recipe, not a new engine. It combines [gufo](https://github.com/gufo-org/gufo) 0.43.0 with a
-lossless patch that changes how routed experts are cached, scheduled and computed. It uses
+[lossless](#quality) patch that changes how routed experts are cached, scheduled and computed. It uses
 [Unsloth's UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) weights and
 [Lucebox's DSpark](https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF) draft model, all
 pinned by revision and checksum. One script checks your machine, downloads everything, builds the
@@ -15,18 +15,25 @@ container and runs an OpenAI-compatible server.
 |---|---:|---:|
 | decode, real coding-agent session replayed (DSpark on) | 30.6 tok/s | **33.1 tok/s** (+8 %) |
 | prefill, fresh 54.7K-token prompt | 448 tok/s | **877 tok/s** (×1.96) |
-| decode, 114K-token prompt, sampling at T=1 | — | 26.0 tok/s |
+| time to first token, per agent turn | 2.34 s | 2.33 s |
+| lowest free RAM during the run | 12.2 GiB | 8.5 GiB |
 | output (greedy) | — | **identical**, 36 of 36 responses |
 
+<sub>Measured 2026-12-19 on one Bosgame M5 (Ryzen AI Max+ 395, 128 GB, Linux 7.0, a single QLC NVMe):
+gufo 0.43.0 `b4ffa66` with and without `patches/gufo-0.43.0-ds41.patch` (sha256 `8080ebc7d20e…`), 86 GiB
+expert cache, DSpark and vision on, two runs each in mirrored order. The slowest recipe run beat the fastest
+stock run. The replay is a private session, so this table can't be re-run as is; `./ds41 bench` can (see
+[Performance](#performance)). A 114K-token prompt sampled at T=1 decoded at 26.0 tok/s.</sub>
+
 ```sh
-git clone https://github.com/CHANGE-ME/ds41-strix-halo && cd ds41-strix-halo
+git clone https://github.com/Jordilg13/ds41-strix-halo && cd ds41-strix-halo
 ./ds41 doctor && ./ds41 install && ./ds41 start && ./ds41 smoke
 ```
 
 **Contents:** [How a 233 GiB model runs in 128 GB](#how-a-233-gib-model-runs-in-128-gb) ·
 [Where the time goes](#where-the-time-goes) · [Techniques](#techniques) · [Quantization](#quantization) ·
-[Performance](#performance) · [Quality](#quality) · [Setup](#setup) · [Usage](#usage) ·
-[Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Building from source](#building-from-source-and-releasing) ·
+[Performance](#performance) · [Quality](#quality) · [Limits](#limits) · [Setup](#setup) · [Usage](#usage) ·
+[Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Building from source](#building-from-source) ·
 [Credits](#credits-and-license)
 
 ---
@@ -165,6 +172,13 @@ UD-IQ1_M is the sweet spot here:
 - **Speed:** ~12 % faster on the bench, and roughly 1.6× in our agent replay, because 70 % of its experts fit
   the cache instead of 59 %.
 
+gufo's own guide recommends UD-IQ2_XXS (with a Q5_K Engram) for 128 GB. This recipe trades that ~4 %
+perplexity for speed. If answer quality matters more to you than tokens per second, UD-IQ2_XXS is the
+safer pick (see the last paragraph of this section).
+
+<sub>The two replay rows were measured with gufo 0.42 and an earlier version of this patch, on a different
+day. That is why UD-IQ1_M's 927 tok/s prefill there differs from the 877 tok/s in the headline table.</sub>
+
 Unsloth's own measurements point the same way:
 
 - **On 1214** (KLD against their BF16 build): UD-IQ1_M averages 91.0 % top-1 agreement and KLD 0.103;
@@ -243,8 +257,10 @@ pointers, not a ranking:
 
 ## Quality
 
-- **This patch does not change outputs.** With greedy decoding, 36 of 36 replay responses are identical
-  token for token to stock gufo 0.43.0. The expert repack and ss2 kernels are bit-identical.
+- **What "lossless" means here.** With greedy decoding (temperature 0) the output is identical token for
+  token to stock gufo 0.43.0: 36 of 36 replay responses. The expert repack and ss2 kernels compute
+  bit-identical results. With sampling (temperature > 0), every token is still drawn from the model's own
+  distribution, but one lever (the sampled draft cut) can change *which* sample a given seed produces.
 - **The quantization sets the quality.** See [Quantization](#quantization). Per Unsloth's per-task
   measurements, UD-IQ1_M stays closest to the full model on tool calling, code and math (95-97 % top-1
   agreement) and drifts most on multilingual and web text (~83 %).
@@ -252,6 +268,22 @@ pointers, not a ranking:
   (see [Techniques](#from-gufo-itself-used-as-is)).
 - **The sampled draft cut** keeps sampling exact but can change which sample a given seed produces.
   `DS41_SAMPLED_CUT=0` turns it off.
+
+## Limits
+
+- **Tested on one box.** The whole install path ran on the reference machine as a new user would run it:
+  `doctor`, a fresh `build`, `download` (all 7 checksums), `image`, `start`, `smoke` 5/5, `bench`.
+  **Not tested:** other Strix Halo machines or SSDs, Podman, a host user whose uid is not 1000, a first
+  build with an empty toolchain volume, and downloading the binary from a GitHub release.
+- **Modest decode gain.** The patch adds 8 % to decode in real use and ~1 % on gufo's bench. Its big win is
+  long prompts (×1.96). [libosmos](https://github.com/mrsirg97-rgb/libosmos) reports more decode than this
+  on the same quant, on its own workload.
+- **The headline decode number comes from a private replay.** The public checks are `./ds41 smoke` and
+  `./ds41 bench`.
+- **One request at a time.** Parallel requests queue.
+- **Memory is tight.** About 8 GiB stays free at the worst moment, which suits a headless box, not a
+  desktop running a browser and an IDE.
+- **256K context tested.** The model's native 1M is untested here.
 
 ## Setup
 
@@ -366,28 +398,14 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | exits while loading | `./ds41 logs`; out of memory → lower `DS41_EXPERT_CACHE_GIB` or raise `DS41_RAM_FLOOR_GIB` |
 | the whole machine freezes | a Strix Halo that runs out of memory with GPU buffers mapped can hang hard. Do not run a second large GPU job (another model, a game, a Vulkan browser tab) next to the server |
 
-## Building from source and releasing
+## Building from source
 
 `./ds41 build` clones gufo v0.43.0 (checking the commit), applies the patch and compiles a gfx1151 binary
 in a `nixos/nix` container. The first run downloads gufo's ~19 GB toolchain into a Docker volume. After
 that a build takes ~6-10 minutes. `./ds41 image` wraps the binary into the official
 `gufo-runtime:0.43.0` image (pinned by digest), through gufo's own launcher, so it loads the same patched
-ROCm runtime as stock gufo.
-
-To publish a prebuilt binary (so users skip the build):
-
-1. Set `DS41_GITHUB_REPO` in [lib/defaults.sh](lib/defaults.sh) to `<you>/<repo>`, and replace `CHANGE-ME` above.
-2. `./ds41 build`, then test it (`./ds41 image && ./ds41 start && ./ds41 smoke`).
-3. `./ds41 release` pins the binary's sha256 in `lib/defaults.sh` and prints the `gh release create` command.
-4. Commit, push, run that command.
-
-Until a release exists, `./ds41 install` builds from source automatically.
-
-**Tested:** the full path above on the reference box, as a new user would run it: `doctor`, a fresh
-`build`, `download` (all 7 checksums), `image`, `start`, `smoke` 5/5, `bench`.
-
-**Not tested:** other Strix Halo boxes or SSDs, Podman, a host user whose uid is not 1000, a first build
-with an empty toolchain volume, and the GitHub-release download path.
+ROCm runtime as stock gufo. `./ds41 install` builds from source by itself when no prebuilt binary is
+published. Maintainers: see [RELEASING.md](RELEASING.md).
 
 ## Credits and license
 
