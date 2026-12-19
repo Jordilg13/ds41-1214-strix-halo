@@ -26,7 +26,7 @@ stock run. The replay is a private session, so this table can't be re-run as is;
 [Performance](#performance)). A 114K-token prompt sampled at T=1 decoded at 26.0 tok/s.</sub>
 
 ```sh
-git clone https://github.com/Jordilg13/ds41-strix-halo && cd ds41-strix-halo
+git clone https://github.com/Jordilg13/ds41-1214-strix-halo && cd ds41-1214-strix-halo
 ./ds41 doctor && ./ds41 install && ./ds41 start && ./ds41 smoke
 ```
 

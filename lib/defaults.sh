@@ -4,7 +4,7 @@ DS41_VERSION="0.43.0-ds41.1"
 
 # Where the prebuilt patched binary is published (GitHub release of THIS repo).
 # Maintainer: set this to your fork before publishing, e.g. "alice/ds41-strix-halo".
-DS41_GITHUB_REPO="${DS41_GITHUB_REPO:-Jordilg13/ds41-strix-halo}"
+DS41_GITHUB_REPO="${DS41_GITHUB_REPO:-Jordilg13/ds41-1214-strix-halo}"
 DS41_BINARY_NAME="gufo-${DS41_VERSION}-gfx1151"
 DS41_BINARY_URL="${DS41_BINARY_URL:-https://github.com/${DS41_GITHUB_REPO}/releases/download/v${DS41_VERSION}/${DS41_BINARY_NAME}}"
 DS41_BINARY_SHA256="${DS41_BINARY_SHA256:-7d04da61b2ff7610f7771fd17e9ba17e72d40192c42258bd2d5a089ae0e127c8}"
