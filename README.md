@@ -1,4 +1,7 @@
-# ds41-strix-halo
+# ds41-1214-strix-halo
+
+> **Beta.** The whole install path is tested end to end, but on one machine only. If you run it, please
+> [report your numbers or problems](https://github.com/Jordilg13/ds41-1214-strix-halo/issues/new/choose): it is the fastest way to make this work on more boxes.
 
 **DeepSeek-V4.1-Flash-1214 on one 128 GB AMD Strix Halo** (Ryzen AI Max+ 395, Radeon 8060S): a 233 GiB
 model served from a mini PC, with vision, tool calls, thinking and 256K context, at **~33 tokens/s** on a
@@ -23,7 +26,7 @@ container and runs an OpenAI-compatible server.
 2 TB (QLC NAND, PCIe 4.0 x4, firmware YM11D343), holding both the OS and the weights; it reads expert-sized
 chunks at 3.2-4.3 GB/s and throttles at ~80 °C. Decode depends on this drive, since missed experts are read
 from it while generating. Software: gufo 0.43.0 `b4ffa66` with and without `patches/gufo-0.43.0-ds41.patch` (sha256 `8080ebc7d20e…`), 86 GiB
-expert cache, DSpark and vision on, two runs each in mirrored order. The slowest recipe run beat the fastest
+expert cache (`DS41_RAM_FLOOR_GIB=8`, a headless box; the default of 12 gives ~82 GiB and ~5 % less decode), DSpark and vision on, two runs each in mirrored order. The slowest recipe run beat the fastest
 stock run. The replay is a private session, so this table can't be re-run as is; `./ds41 bench` can (see
 [Performance](#performance)). A 114K-token prompt sampled at T=1 decoded at 26.0 tok/s.</sub>
 
@@ -68,8 +71,10 @@ flowchart LR
 ```
 
 Memory at the worst moment, measured: expert cache 85-86 GiB; dense weights, runtime and KV ~10.3 GiB;
-drafter 4.75 GiB; vision 1.0 GiB; up to ~4 GiB of scratch for wide prompt passes. That leaves ~8 GiB free
-for the OS. This is why the box should run little else, and why `./ds41` sizes the cache from
+drafter 4.75 GiB; vision 1.0 GiB; up to ~4 GiB of scratch for wide prompt passes. That left ~8 GiB free
+for the OS on this headless box. `./ds41` keeps 12 GiB free by default (`DS41_RAM_FLOOR_GIB`), because a
+Strix Halo that runs out of memory with GPU buffers mapped can freeze. This is why the box should run little
+else, and why `./ds41` sizes the cache from
 `MemAvailable` when it starts.
 
 ## Where the time goes
@@ -293,8 +298,8 @@ pointers, not a ranking:
 - **The headline decode number comes from a private replay.** The public checks are `./ds41 smoke` and
   `./ds41 bench`.
 - **One request at a time.** Parallel requests queue.
-- **Memory is tight.** About 8 GiB stays free at the worst moment, which suits a headless box, not a
-  desktop running a browser and an IDE.
+- **Memory is tight.** By default 12 GiB stays free at the worst moment. That is enough for a light desktop,
+  not for a desktop running a browser, an IDE and other models; the reference numbers used 8 GiB on a headless box.
 - **256K context tested.** The model's native 1M is untested here.
 
 ## Setup
@@ -391,7 +396,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 | `DS41_MODELS_DIR` | `~/.local/share/ds41/models` | put it on your fastest NVMe |
 | `DS41_HOST` / `DS41_PORT` | `127.0.0.1` / `8000` | the API has no authentication: firewall it before using `0.0.0.0` |
 | `DS41_EXPERT_CACHE_GIB` | `auto` | MemAvailable at start − ~23 GiB − `DS41_RAM_FLOOR_GIB`, at most 92 |
-| `DS41_RAM_FLOOR_GIB` | `8` | RAM left for the OS at the worst moment; raise it on a desktop |
+| `DS41_RAM_FLOOR_GIB` | `12` | RAM left for the OS at the worst moment; `8` on a headless box (+~5 % decode), more on a busy desktop |
 | `DS41_DSPARK` | `1` | `0` frees 4.7 GiB for the cache but decodes ~25 % slower on agent text |
 | `DS41_VISION` | `1` | `0` frees ~1 GiB |
 | `DS41_LEVERS` | `on` | `off` = stock gufo 0.43.0 behaviour, for your own A/B |
@@ -428,5 +433,6 @@ MIT, see [LICENSE](LICENSE). This project builds on:
 - Lucebox's DSpark draft model;
 - DeepSeek's weights.
 
-All are MIT licensed; see [NOTICE.md](NOTICE.md). This project is not affiliated with any of them, nor
+All are MIT licensed; see [NOTICE.md](NOTICE.md). gufo's own license and third-party notices, which cover the
+prebuilt binary, are in [notices/gufo-0.43.0/](notices/gufo-0.43.0/) and attached to every release. This project is not affiliated with any of them, nor
 with AMD.

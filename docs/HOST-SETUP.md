@@ -43,7 +43,7 @@ gufo is tested on Linux 6.18.4 or newer.
 
 ## Memory discipline
 
-At its worst moment the server leaves about `DS41_RAM_FLOOR_GIB` (8 GiB by default) free. On a box with a
+At its worst moment the server leaves about `DS41_RAM_FLOOR_GIB` (12 GiB by default; 8 is fine on a headless box) free. On a box with a
 desktop session, a browser or another model loaded, either close them before `./ds41 start` (the expert
 cache is sized from `MemAvailable` at start) or raise `DS41_RAM_FLOOR_GIB`. Running out of memory with
 GPU buffers mapped can freeze a Strix Halo hard; do not run a second large GPU job next to the server.

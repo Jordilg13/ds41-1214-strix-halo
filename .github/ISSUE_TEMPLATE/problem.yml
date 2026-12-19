@@ -1,0 +1,26 @@
+name: Problem
+description: Install or runtime problem
+title: "[problem] <short description>"
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and which command
+    validations: {required: true}
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `./ds41 doctor`
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Last 80 lines of `./ds41 logs` (if the server started)
+      render: text
+  - type: input
+    id: os
+    attributes:
+      label: Distro, kernel (`uname -r`), Docker or Podman version
+    validations: {required: true}

@@ -12,5 +12,8 @@ container images; `./ds41` downloads them from their publishers at pinned versio
 | DSpark draft model (Q2K-Q4K) | https://huggingface.co/Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF | MIT |
 
 The patch in `patches/gufo-0.43.0-ds41.patch` is a modification of gufo and is distributed under gufo's MIT
-license. Binaries built from it must keep gufo's copyright notice (it is in the gufo source tree and in
+license. The prebuilt binary is gufo 0.43.0 plus that patch: gufo's `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`
+and `licenses/` are copied unchanged in `notices/gufo-0.43.0/` and attached to each release as
+`gufo-0.43.0-notices.tar.gz`. The binary loads FFmpeg (GPL) only on demand from the gufo runtime image for video
+features this recipe does not use; it does not link it. Binaries built from it must keep gufo's copyright notice (it is in the gufo source tree and in
 the runtime image). This project is not affiliated with gufo, DeepSeek, Unsloth, Lucebox or AMD.

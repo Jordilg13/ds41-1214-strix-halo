@@ -5,7 +5,8 @@ DS41_HOST=127.0.0.1               # [127.0.0.1] 0.0.0.0 serves your LAN; the API
 DS41_PORT=8000                    # [8000]
 DS41_MODEL_NAME=deepseek-v4.1-flash
 DS41_EXPERT_CACHE_GIB=auto        # [auto] = MemAvailable at start - ~23 GiB - DS41_RAM_FLOOR_GIB, max 92
-DS41_RAM_FLOOR_GIB=8              # [8] RAM kept free for the OS; raise it on a desktop with a browser open
+DS41_RAM_FLOOR_GIB=12             # [12] RAM kept free for the OS at the worst moment; 8 on a headless box
+                                  #      (the reference numbers used 8; each GiB less floor = ~1.4 % more decode)
 DS41_PROMPT_RAM_GIB=1             # [1] RAM prompt cache; the memory is worth more in the expert cache
 DS41_PROMPT_DISK_GIB=16           # [16]
 DS41_CONTEXT=262144               # [262144]

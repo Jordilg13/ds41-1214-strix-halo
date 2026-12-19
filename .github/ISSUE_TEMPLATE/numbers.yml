@@ -1,0 +1,40 @@
+name: My numbers / it works on my box
+description: Share how ds41 runs on your Strix Halo, so the README can list more machines
+title: "[numbers] <your box>"
+labels: [numbers]
+body:
+  - type: input
+    id: box
+    attributes:
+      label: Machine
+      description: Mini PC / laptop model, RAM, BIOS iGPU memory setting
+      placeholder: "e.g. GMKtec EVO-X2, 128 GB, UMA 512 MB"
+    validations: {required: true}
+  - type: input
+    id: ssd
+    attributes:
+      label: SSD holding the weights
+      description: Model, PCIe generation, QLC or TLC, heatsink yes/no (decode depends on it)
+      placeholder: "e.g. Samsung 990 PRO 2 TB, PCIe 4.0, TLC, heatsink"
+    validations: {required: true}
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `./ds41 doctor`
+      render: text
+    validations: {required: true}
+  - type: textarea
+    id: config
+    attributes:
+      label: Output of `./ds41 config`
+      render: text
+  - type: textarea
+    id: bench
+    attributes:
+      label: Output of `./ds41 bench` (stop the server first)
+      render: text
+  - type: textarea
+    id: real
+    attributes:
+      label: Real use (optional)
+      description: Decode tok/s you see in your agent or chat, and the kind of text (code, prose, agent turns)
