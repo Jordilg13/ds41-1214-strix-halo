@@ -29,6 +29,8 @@ got=$(git -C "$SRC" rev-parse HEAD)
 if git -C "$SRC" apply --reverse --check "$PATCH" 2>/dev/null; then
   echo "==> patch already applied"
 else
+  # Start from the pinned commit, so a newer patch also applies over a tree an older one patched.
+  git -C "$SRC" reset --quiet --hard "$GUFO_COMMIT"
   echo "==> applying $(basename "$PATCH")"
   git -C "$SRC" apply "$PATCH"
 fi
@@ -43,10 +45,13 @@ echo "==> compiling in nixos/nix (volume $VOL, $JOBS jobs, memory $MEM); the fir
     if [ ! -f build/ds41/build.ninja ]; then
       cmake -S . -B build/ds41 -G Ninja \$(echo \$cmakeFlags | tr \" \" \"\\n\" | grep -v -E \"SDK_INSTALL|HIP_ARCH|RELEASE_VERSION\") \
         -DGUFO_RELEASE_VERSION=\$VER -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_HIP_STANDARD_LIBRARIES=\"-lstdc++ -lm\"
+    else
+      cmake -B build/ds41 -DGUFO_RELEASE_VERSION=\$VER >/dev/null   # an existing tree keeps the version it was configured with
     fi
     nice -n 10 ninja -C build/ds41 -j\$JOBS gufo
   "
   chown -R "$HUID:$HGID" /src
 '
 install -m 755 "$SRC/build/ds41/gufo" "$ROOT/dist/gufo"
+printf '%s\n' "$DS41_VERSION" > "$ROOT/dist/gufo.version"
 echo "==> dist/gufo  sha256 $(sha256sum "$ROOT/dist/gufo" | cut -d" " -f1)"

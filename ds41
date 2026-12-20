@@ -14,6 +14,7 @@ DS41_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 source "$DS41_ROOT/lib/defaults.sh"
 
 DS41_CONF="${DS41_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/ds41/ds41.conf}"
+# shellcheck source=/dev/null
 [ -f "$DS41_CONF" ] && source "$DS41_CONF"
 
 # ---- configuration (override in $DS41_CONF or the environment) -------------------------------------
@@ -58,6 +59,8 @@ engine() {
   else echo none; fi
 }
 E() { local e; e=$(engine); [ "$e" = none ] && die "no docker or podman found"; "$e" "$@"; }
+# No `grep -q` in a pipe: under pipefail an early grep exit can fail the pipeline with SIGPIPE.
+is_running() { grep -qx "$DS41_CONTAINER" <<<"$(E ps --format '{{.Names}}' 2>/dev/null)"; }
 
 gib_of_kib() { awk -v k="$1" 'BEGIN{printf "%.1f", k/1048576}'; }
 meminfo() { awk -v f="$1:" '$1==f{print $2}' /proc/meminfo; }   # kB
@@ -95,7 +98,7 @@ cmd_doctor() {
   if [ "$(printf '%s\n6.18.4\n' "${k%%-*}" | sort -V | head -1)" = 6.18.4 ]; then ok "kernel $k"
   else warn "kernel $k: gufo is tested on Linux >= 6.18.4"; fi
 
-  if gfx_targets | grep -q '^110501$'; then ok "GPU gfx1151 (Radeon 8060S, Ryzen AI Max+ 395 class)"
+  if grep -q '^110501$' <<<"$(gfx_targets)"; then ok "GPU gfx1151 (Radeon 8060S, Ryzen AI Max+ 395 class)"
   else bad "no gfx1151 GPU found in /sys/class/kfd (targets: $(gfx_targets | tr '\n' ' ')). This recipe is for Strix Halo only."; fi
   [ -e /dev/kfd ] && ok "/dev/kfd present" || bad "/dev/kfd missing: is the amdgpu driver loaded?"
 
@@ -121,8 +124,8 @@ cmd_doctor() {
   elif E info >/dev/null 2>&1; then ok "container engine: $e"
   else bad "$e is installed but '$e info' fails: add your user to the docker group or start the daemon"; fi
 
-  if E ps --format '{{.Names}}' 2>/dev/null | grep -qx "$DS41_CONTAINER"; then ok "port $DS41_PORT: used by the running ds41 server"
-  elif command -v ss >/dev/null && ss -ltnH "sport = :$DS41_PORT" 2>/dev/null | grep -q .; then
+  if is_running; then ok "port $DS41_PORT: used by the running ds41 server"
+  elif command -v ss >/dev/null && [ -n "$(ss -ltnH "sport = :$DS41_PORT" 2>/dev/null)" ]; then
     bad "port $DS41_PORT is already in use by another program: set DS41_PORT in $DS41_CONF"
   else ok "port $DS41_PORT is free"; fi
 
@@ -190,8 +193,12 @@ cmd_download() {
 cmd_build() { bash "$DS41_ROOT/scripts/build-gufo.sh" "$@"; }
 
 fetch_binary() {
-  local bin="$DS41_ROOT/dist/gufo"
-  if [ -f "$bin" ]; then say "  using $bin ($(sha256sum "$bin" | cut -c1-16)…)"; return; fi
+  local bin="$DS41_ROOT/dist/gufo" ver="$DS41_ROOT/dist/gufo.version"
+  if [ -f "$bin" ] && [ "$(cat "$ver" 2>/dev/null)" = "$DS41_VERSION" ]; then
+    say "  using $bin ($DS41_VERSION, $(sha256sum "$bin" | cut -c1-16)…)"; return
+  fi
+  [ -f "$bin" ] && say "  dist/gufo is not $DS41_VERSION: fetching the new binary"
+  rm -f "$bin" "$ver"
   mkdir -p "$DS41_ROOT/dist"
   case "$DS41_GITHUB_REPO" in CHANGE-ME/*)
     say "  no prebuilt binary configured (DS41_GITHUB_REPO is unset in lib/defaults.sh): building from source"
@@ -202,7 +209,7 @@ fetch_binary() {
     rm -f "$bin.part"; say "  download failed: building from source instead"; cmd_build; return
   fi
   if [ -n "$DS41_BINARY_SHA256" ] && ! sha_ok "$bin.part" "$DS41_BINARY_SHA256"; then rm -f "$bin.part"; die "binary sha256 mismatch"; fi
-  mv "$bin.part" "$bin"; chmod +x "$bin"
+  mv "$bin.part" "$bin"; chmod +x "$bin"; printf '%s\n' "$DS41_VERSION" > "$ver"
 }
 
 cmd_image() {
@@ -239,7 +246,7 @@ cmd_install() {
 # ---- run ---------------------------------------------------------------------------------------------
 lever_env() {
   if [ "$DS41_LEVERS" = off ]; then
-    printf '%s\n' DS41_EXPERT_REPACK=0 DS41_GEMV_SS2=0
+    printf '%s\n' DS41_EXPERT_REPACK=0 DS41_GEMV_SS2=0 DS41_MR_INDEXER=0
   else
     printf '%s\n' GUFO_WIDE_WHEN_IDLE=1 DS41_WIDE_BATCH=8192 DS41_WIDE_MIN=2049 GUFO_WIDE_KEEP=1 \
       DS41_STEAL_CAP_GIB=3 "DS41_SAMPLED_CUT=$DS41_SAMPLED_CUT"
@@ -275,7 +282,7 @@ preflight_run() {
   [ -f "$DS41_MODELS_DIR/$SHARD1" ] || die "weights not found in $DS41_MODELS_DIR: run ./ds41 download"
   E image inspect "$DS41_IMAGE" >/dev/null 2>&1 || die "image $DS41_IMAGE missing: run ./ds41 image"
   mkdir -p "$DS41_CACHE_DIR/prompts" "$DS41_CACHE_DIR/home"
-  if E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER"; then die "already running (./ds41 stop first)"; fi
+  if is_running; then die "already running (./ds41 stop first)"; fi
   E rm -f "$DS41_CONTAINER" >/dev/null 2>&1 || true
 }
 
@@ -290,7 +297,7 @@ run_server() {   # $1 = -d (background) or -i (foreground)
     say "started; waiting for /ready (first load 1-3 min) ..."
     local i; for i in $(seq 1 300); do
       curl -sf -m 2 "http://127.0.0.1:$DS41_PORT/ready" >/dev/null 2>&1 && { say "ready after ~$((i * 2)) s"; return; }
-      E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER" || { E logs --tail 40 "$DS41_CONTAINER" 2>&1; die "server exited"; }
+      is_running || { E logs --tail 40 "$DS41_CONTAINER" 2>&1; die "server exited"; }
       sleep 2
     done
     die "not ready after 10 min: ./ds41 logs"
@@ -302,7 +309,7 @@ run_server() {   # $1 = -d (background) or -i (foreground)
 cmd_stop()   { E stop -t 60 "$DS41_CONTAINER" >/dev/null 2>&1 || true; E rm -f "$DS41_CONTAINER" >/dev/null 2>&1 || true; say stopped; }
 cmd_logs()   { E logs "${@:---tail=200}" "$DS41_CONTAINER"; }
 cmd_status() {
-  if E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER"; then
+  if is_running; then
     say "running · $(curl -sf -m 2 "http://127.0.0.1:$DS41_PORT/ready" >/dev/null && echo ready || echo loading) · http://$DS41_HOST:$DS41_PORT/v1"
     E logs "$DS41_CONTAINER" 2>&1 | grep 'expert cache interval' | tail -1 | sed 's/.*interval: /  last expert-cache interval: /' || true
   else say "not running"; fi
@@ -323,11 +330,12 @@ cmd_config() {
 cmd_smoke() { python3 "$DS41_ROOT/scripts/smoke.py" "http://127.0.0.1:$DS41_PORT" "$DS41_MODEL_NAME" "$@"; }
 
 cmd_bench() {   # gufo's own pp/tg bench (repeats one text: compute-bound, optimistic for streamed experts)
-  E ps --format '{{.Names}}' | grep -qx "$DS41_CONTAINER" && die "stop the server first (./ds41 stop): the bench needs the whole GPU"
+  is_running && die "stop the server first (./ds41 stop): the bench needs the whole GPU"
   [ -f "$DS41_MODELS_DIR/$SHARD1" ] || die "weights missing"
   mkdir -p "$DS41_CACHE_DIR/home"
   local ca=(); mapfile -d '' ca < <(container_args)
   local c; c=$(cache_gib)
+  # shellcheck disable=SC2054  # -d takes a comma-separated list
   local b=(bench -m "/models/$SHARD1" --stream-experts --expert-cache-bytes "$((c * GIB))" -p 2048 -n 128 -d 0,8192,32768 -r 2)
   [ "$DS41_DSPARK" = 1 ] && b+=(--speculative dspark --dspark-model "/models/$DRAFTER")
   say "gufo bench, expert cache ${c} GiB, DSpark $DS41_DSPARK, levers $DS41_LEVERS"

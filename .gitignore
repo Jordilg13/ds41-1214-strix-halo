@@ -3,3 +3,5 @@ dist/
 *.gguf
 *.part
 ds41.conf
+out/
+__pycache__/

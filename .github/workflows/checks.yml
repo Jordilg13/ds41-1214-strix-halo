@@ -1,0 +1,35 @@
+# Checks that need no GPU and no weights: scripts, pins, docs, and that the patch still applies to the pinned gufo.
+name: checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts (shellcheck)
+        run: shellcheck -S warning ds41 scripts/*.sh
+      - name: Python syntax
+        run: python3 -m py_compile scripts/*.py evals/*.py
+      - name: CLI runs
+        run: ./ds41 help >/dev/null
+      - name: Pinned weights manifest
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          rows = [l.rstrip("\n").split("\t") for l in open("lib/manifest.tsv") if l.strip() and not l.startswith("#")]
+          bad = [r for r in rows if len(r) != 7 or not re.fullmatch(r"[0-9a-f]{40}", r[2])
+                 or not r[4].isdigit() or not re.fullmatch(r"[0-9a-f]{64}", r[5])]
+          print(f"{len(rows)} rows, {len(bad)} bad"); sys.exit(1 if bad else 0)
+          PY
+      - name: Docs links
+        run: python3 scripts/check-docs.py
+      - name: Patch applies to the pinned gufo
+        run: |
+          source lib/defaults.sh
+          git clone --quiet --depth 1 --branch "$GUFO_TAG" "$GUFO_GIT" /tmp/gufo
+          test "$(git -C /tmp/gufo rev-parse HEAD)" = "$GUFO_COMMIT"
+          git -C /tmp/gufo apply --check --verbose patches/gufo-0.43.0-ds41.patch 2>&1 | tail -3
