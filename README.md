@@ -89,21 +89,22 @@ patch doesn't change them. Method, settings and what is not covered: [docs/CORRE
 
 The model doesn't fit in memory. gufo keeps the dense weights resident, holds about two thirds of the routed
 experts in an **expert cache** in GPU-visible RAM, and reads the rest from the SSD when a token needs them.
-The cache serves ~99 % of lookups, but the misses still cost about a quarter of each token's time. The patch
-adds six levers, each behind its own switch (`DS41_LEVERS=off` turns them all off):
+The cache serves ~99 % of lookups, but the misses still cost about a quarter of each token's time. Six
+levers, one patch each, attack that. Each has its own switch in `ds41.conf` (`./ds41 levers` lists them, and
+`DS41_LEVERS=off` turns them all off):
 
-| lever | effect |
-|---|---|
-| wide prompt passes when idle | long prompts in 8,192-token passes read each expert ~4× less often: the prefill gain |
-| expert repack at upload | GPU-friendly tiles for the routed-expert kernels (bit-identical) |
-| multi-row indexer | the attention indexer scores all rows of a draft check together (bit-identical) |
-| ss2 Q6_K kernel | faster dense kernel for 2-6 tokens at a time (bit-identical) |
-| steal cap | stops the first layers from taking the cache slots the last layers miss most |
-| timing-aware sampled draft cut | at temperature > 0, checks a draft only when it pays for its cost |
+| lever | switch | effect |
+|---|---|---|
+| wide prompt passes when idle | `DS41_WIDE_PASSES` | long prompts in 8,192-token passes read each expert ~4× less often: the prefill gain |
+| expert repack at upload | `DS41_EXPERT_REPACK` | GPU-friendly tiles for the routed-expert kernels (bit-identical) |
+| multi-row indexer | `DS41_MR_INDEXER` | the attention indexer scores all rows of a draft check together (bit-identical) |
+| ss2 Q6_K kernel | `DS41_GEMV_SS2` | faster dense kernel for 2-6 tokens at a time (bit-identical) |
+| steal cap | `DS41_STEAL_CAP_GIB` | stops the first layers from taking the cache slots the last layers miss most |
+| timing-aware sampled draft cut | `DS41_SAMPLED_CUT` | at temperature > 0, checks a draft only when it pays for its cost |
 
 Details: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) (memory map, time budget, each lever's measurements) ·
-[docs/QUANTIZATION.md](docs/QUANTIZATION.md) (why UD-IQ1_M) · [docs/PATCH.md](docs/PATCH.md) (the patch file
-by file, and why a patch) · [docs/BUILDING.md](docs/BUILDING.md) (build from source).
+[docs/QUANTIZATION.md](docs/QUANTIZATION.md) (why UD-IQ1_M) · [docs/PATCH.md](docs/PATCH.md) (the patches,
+turning levers on and off, why patches) · [docs/BUILDING.md](docs/BUILDING.md) (build from source).
 
 ## Limitations / known issues
 

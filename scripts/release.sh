@@ -17,5 +17,5 @@ echo "pinned sha256 $sha in lib/defaults.sh"
 echo
 echo "Commit lib/defaults.sh, push, then publish the release:"
 echo "  gh release create v$DS41_VERSION --repo $DS41_GITHUB_REPO --title \"v$DS41_VERSION\" \\"
-echo "     --notes \"gufo $GUFO_TAG + patches/gufo-0.43.0-ds41.patch, gfx1151\" \\"
+echo "     --notes \"gufo $GUFO_TAG + the patches in patches/gufo-0.43.0/, gfx1151\" \\"
 echo "     dist/$DS41_BINARY_NAME dist/$DS41_BINARY_NAME.sha256 dist/gufo-0.43.0-notices.tar.gz"

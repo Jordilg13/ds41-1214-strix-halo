@@ -68,8 +68,9 @@ one grows it. Each lever below shrinks one row of this table.
 
 ## What this patch adds
 
-`patches/gufo-0.43.0-ds41.patch` (13 files). Every lever has its own switch; `DS41_LEVERS=off` turns them
-all off, so the same binary behaves like stock gufo 0.43.0.
+One patch per lever in `patches/gufo-0.43.0/` ([PATCH.md](PATCH.md)). Every lever has its own switch in
+`ds41.conf` (`./ds41 levers` lists them); `DS41_LEVERS=off` turns them all off, so the same binary behaves like
+stock gufo 0.43.0.
 
 Each lever was measured on its own, back to back with and without it, on the build it was developed on.
 The gains overlap and were measured on different builds, so they don't add up to the end-to-end result;

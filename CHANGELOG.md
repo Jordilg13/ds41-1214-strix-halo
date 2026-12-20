@@ -2,6 +2,20 @@
 
 Versions are `<gufo version>-ds41.<n>`. Each entry says what to re-download when you update.
 
+## Unreleased
+
+**Update:** `git pull`. The binary is unchanged (same sha256); nothing to re-download.
+
+- The patch is split into a series in `patches/gufo-0.43.0/`: `0001-common` plus one patch per lever, each
+  with a description at the top. Applied in order they are byte-identical to the ds41.2 patch.
+- Every lever has its own switch in `ds41.conf` (`DS41_WIDE_PASSES`, `DS41_EXPERT_REPACK`, `DS41_MR_INDEXER`,
+  `DS41_GEMV_SS2`, `DS41_STEAL_CAP_GIB`, `DS41_SAMPLED_CUT`); new `./ds41 levers` lists them and their state.
+  An existing `ds41.conf` keeps working (all levers default on).
+- `DS41_SKIP_PATCHES="<names>" ./ds41 build` leaves levers out of the binary; `./ds41 image` then uses that
+  custom build (`<version>-custom`) instead of downloading the release binary.
+- `scripts/patches.py`: check every combination applies, and turn the series into git commits and back for
+  editing. CI checks all 64 combinations.
+
 ## v0.43.0-ds41.2 — 2026-12-20 (beta)
 
 **Update:** `git pull && ./ds41 stop && ./ds41 image && ./ds41 start`. Only the binary changes (~590 MB); the

@@ -1,0 +1,129 @@
+ds41: timing-aware sampled draft cut
+
+At temperature > 0, DSpark drafts are cut where the expected accepted tokens
+stop paying for the check's measured cost (DS41_SAMPLED_CUT=1), instead of
+gufo's fixed confidence cut. Tokens are still drawn from the model's own
+distribution, but a fixed seed can give a different sample than stock gufo.
+Off unless DS41_SAMPLED_CUT=1 (./ds41's default).
+
+diff --git a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deepseek41flash/runtime/v41_session.cpp
+index 80082d9..e2e1110 100644
+--- a/src/models/deepseek41flash/runtime/v41_session.cpp
++++ b/src/models/deepseek41flash/runtime/v41_session.cpp
+@@ -107,6 +107,9 @@ struct ds41_session {
+                                               87.5f, 98.1f, 109.2f};
+     float draft_ms = 5.5f;
+     float gain_ms = kGainPrior;
++    /* ds41 (DS41_SAMPLED_CUT): acceptance of a sampled draft by the
++     * drafter's top probability q, in buckets of 0.2; learned online. */
++    float sacc[5] = {0.25f, 0.4f, 0.55f, 0.75f, 0.9f};
+     uint32_t plain = 0;  // plain steps since the last cycle
+     uint32_t probe =
+         kProbeFirst;  // plain steps before a one-draft cycle re-measures
+@@ -636,6 +639,25 @@ void ema(float& v, float x, float rate = kPolicyRate) {
+   v += rate * (x - v);
+ }
+ 
++/* ds41 (timing-aware sampled draft cut):
++ * DS41_SAMPLED_CUT=1 gives sampled cycles the greedy path's timing-aware
++ * policy: draft only while drafting pays (gain_ms vs draft_ms, with probes),
++ * then verify the prefix that maximizes expected emitted tokens per ms, with
++ * acceptance estimated from the drafter's top probability q. The cut depends
++ * only on q and past timings, never on the target's probabilities, so
++ * speculative sampling stays exact; seeded outputs depend on timing. */
++bool sampled_cut_enabled() {
++  static const bool v = [] {
++    const char* e = std::getenv("DS41_SAMPLED_CUT");
++    return e && *e == '1';
++  }();
++  return v;
++}
++constexpr float kSaccPrior[5] = {0.25f, 0.4f, 0.55f, 0.75f, 0.9f};
++uint32_t sacc_bucket(float top) {
++  return (uint32_t)std::clamp((int)(top * 5.0f), 0, 4);
++}
++
+ /* The request's next token from target logits: the argmax (greedy) or a
+  * draw by the request's sampler. */
+ int draw(const ds41_session* s, const ds41_dspark_sampler* sampler,
+@@ -734,6 +756,10 @@ struct Cycle {
+    * whether a learned cycle drafted and the saving its width predicts, and
+    * the drafter's outputs. */
+   bool draft = false, learned = false, drafted = false;
++  /* ds41: a sampled cycle under the timing-aware cut (DS41_SAMPLED_CUT)
++   * and the drafts its drafter produced before the cut. */
++  bool scut = false;
++  uint32_t n_drafts = 0;
+   float gain = 0.0f;
+   float top[DS41_DSPARK_BLOCK] = {}, confidence[DS41_DSPARK_BLOCK] = {};
+   std::chrono::steady_clock::time_point t0, t1;
+@@ -850,9 +876,11 @@ int prepare(Cycle& c, char* error, size_t capacity) {
+         std::min({(uint32_t)DS41_DSPARK_BLOCK, item.max_draft_tokens, room,
+                   c.stochastic ? UINT32_MAX : c.cap});
+     c.learned = !c.stochastic && ds41_dspark_has_confidence(s->engine->dspark);
+-    c.tail = c.stochastic ? limit
+-             : c.learned  ? (learned_drafts(s) ? limit : 0)
+-                          : draft_width(s, limit);
++    c.scut = c.stochastic && sampled_cut_enabled();
++    c.tail = c.scut         ? (learned_drafts(s) ? limit : 0)
++             : c.stochastic ? limit
++             : c.learned    ? (learned_drafts(s) ? limit : 0)
++                            : draft_width(s, limit);
+     c.plain = c.tail == 0;
+     if (c.tail != 0 && ds41_dspark_state_end(s->dspark) != c.first)
+       c.tail = 0;
+@@ -917,6 +945,18 @@ void finish_draft(Cycle& c, bool drafted) {
+     c.tail = best_width(s, c.confidence, c.tail, true, &c.gain);
+   } else if (c.learned) {
+     c.tail = 0;
++  } else if (c.scut && drafted) {
++    auto& p = s->policy;
++    if (!c.shared)
++      ema(p.draft_ms, ms(c.t0, c.t1));
++    c.drafted = true;
++    c.n_drafts = c.tail;
++    float acc[DS41_DSPARK_BLOCK];
++    for (uint32_t k = 0; k < c.tail; k++)
++      acc[k] = p.sacc[sacc_bucket(c.top[k])];
++    c.tail = best_width(s, acc, c.tail, true, &c.gain);
++  } else if (c.scut) {
++    c.tail = 0;
+   } else if (c.stochastic) {
+     uint32_t confident = 0;
+     while (confident < c.tail &&
+@@ -1282,6 +1322,26 @@ int finish_cycle(Cycle& c, char* error, size_t capacity,
+   auto& p = s->policy;
+   if (c.drafted)
+     learned_outcome(s, c, accepted, t2);
++  if (c.scut && c.drafted) {
++    /* Verified drafts up to the first rejection teach their bucket; drafts
++     * the cut skipped relax theirs toward the prior, so it is retried. */
++    for (uint32_t k = 0; k < c.n_drafts; k++) {
++      const uint32_t b = sacc_bucket(c.top[k]);
++      if (k < c.tail && k < accepted)
++        ema(p.sacc[b], k + 1 < accepted ? 1.0f : 0.0f);
++      else if (k >= c.tail)
++        ema(p.sacc[b], kSaccPrior[b], kPolicyRelax);
++    }
++  }
++  if (trace && c.scut)
++    fprintf(stderr,
++            "ds41: sampled pos=%u drafted=%d width=%u emitted=%u "
++            "top=%.3f,%.3f,%.3f,%.3f,%.3f draft=%.1fms verify=%.1fms "
++            "gain_ms=%.1f draft_ms=%.1f plain_ms=%.1f\n",
++            c.first, c.drafted, c.tail, accepted, c.top[0], c.top[1], c.top[2],
++            c.top[3], c.top[4], c.drafted ? ms(c.t0, c.t1) : 0.0f,
++            ms(c.drafted ? c.t1 : c.t0, t2), p.gain_ms, p.draft_ms,
++            p.verify_ms[0]);
+   if (trace && c.learned)
+     fprintf(stderr,
+             "ds41: learned pos=%u drafted=%d width=%u emitted=%u "
+@@ -1293,7 +1353,7 @@ int finish_cycle(Cycle& c, char* error, size_t capacity,
+             p.gain_ms, p.draft_ms, p.verify_ms[0]);
+   if (m == 1) {
+     /* A plain step's time; after a discarded draft, the part after it. */
+-    if (!c.shared && (c.plain || c.learned)) {
++    if (!c.shared && (c.plain || c.learned || c.scut)) {
+       ema(p.verify_ms[0], ms(c.plain ? c.t0 : c.t1, t2));
+       for (uint32_t w = 1; w <= DS41_DSPARK_BLOCK; w++)
+         p.verify_ms[w] = std::max(p.verify_ms[w], p.verify_ms[w - 1] + 8.0f);

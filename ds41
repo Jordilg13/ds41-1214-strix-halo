@@ -30,12 +30,17 @@ DS41_PROMPT_RAM_GIB="${DS41_PROMPT_RAM_GIB:-1}"
 DS41_PROMPT_DISK_GIB="${DS41_PROMPT_DISK_GIB:-16}"
 DS41_DSPARK="${DS41_DSPARK:-1}"                # speculative decoding with the DSpark drafter (lossless)
 DS41_VISION="${DS41_VISION:-1}"                # image input (mmproj)
-DS41_LEVERS="${DS41_LEVERS:-on}"               # off = the same binary behaves like stock gufo 0.43.0
+DS41_LEVERS="${DS41_LEVERS:-on}"               # off = all levers below off: the same binary behaves like stock gufo 0.43.0
+DS41_WIDE_PASSES="${DS41_WIDE_PASSES:-1}"      # lever: wide prompt passes when idle (prefill)
+DS41_EXPERT_REPACK="${DS41_EXPERT_REPACK:-1}"  # lever: expert repack at upload (bit-identical)
+DS41_MR_INDEXER="${DS41_MR_INDEXER:-1}"        # lever: multi-row attention indexer (bit-identical)
+DS41_GEMV_SS2="${DS41_GEMV_SS2:-1}"            # lever: ss2 Q6_K dense kernel (bit-identical)
+DS41_STEAL_CAP_GIB="${DS41_STEAL_CAP_GIB:-3}"  # lever: steal cap in GiB; 0 = off
 DS41_ENGINE="${DS41_ENGINE:-}"                 # docker | podman (auto)
 DS41_EXTRA_ARGS="${DS41_EXTRA_ARGS:-}"         # extra `gufo serve llm` flags
 DS41_CONTAINER_USER="${DS41_CONTAINER_USER:-$(id -u):$(id -g)}"   # docker --user (the host user by default)
 DS41_EXTRA_ENV="${DS41_EXTRA_ENV:-}"           # extra KEY=VALUE environment for the server, space-separated
-DS41_SAMPLED_CUT="${DS41_SAMPLED_CUT:-1}"      # 0 = seed-reproducible sampled decoding (upstream fixed draft cut)
+DS41_SAMPLED_CUT="${DS41_SAMPLED_CUT:-1}"      # lever: timing-aware sampled draft cut; 0 = gufo's fixed cut (seed-reproducible)
 DS41_HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 
 GIB=1073741824
@@ -194,8 +199,11 @@ cmd_build() { bash "$DS41_ROOT/scripts/build-gufo.sh" "$@"; }
 
 fetch_binary() {
   local bin="$DS41_ROOT/dist/gufo" ver="$DS41_ROOT/dist/gufo.version"
-  if [ -f "$bin" ] && [ "$(cat "$ver" 2>/dev/null)" = "$DS41_VERSION" ]; then
-    say "  using $bin ($DS41_VERSION, $(sha256sum "$bin" | cut -c1-16)…)"; return
+  local have; have=$(cat "$ver" 2>/dev/null || true)
+  if [ -f "$bin" ] && { [ "$have" = "$DS41_VERSION" ] || [ "$have" = "$DS41_VERSION-custom" ]; }; then
+    say "  using $bin ($have, $(sha256sum "$bin" | cut -c1-16)…)"
+    [ "$have" = "$DS41_VERSION-custom" ] && say "  custom build without: $(cd "$DS41_ROOT/patches/gufo-0.43.0" && grep -v '^#' series | grep -vxFf "$DS41_ROOT/dist/gufo.patches" | tr '\n' ' ')"
+    return
   fi
   [ -f "$bin" ] && say "  dist/gufo is not $DS41_VERSION: fetching the new binary"
   rm -f "$bin" "$ver"
@@ -210,6 +218,7 @@ fetch_binary() {
   fi
   if [ -n "$DS41_BINARY_SHA256" ] && ! sha_ok "$bin.part" "$DS41_BINARY_SHA256"; then rm -f "$bin.part"; die "binary sha256 mismatch"; fi
   mv "$bin.part" "$bin"; chmod +x "$bin"; printf '%s\n' "$DS41_VERSION" > "$ver"
+  grep -v '^#' "$DS41_ROOT/patches/gufo-0.43.0/series" > "$DS41_ROOT/dist/gufo.patches"
 }
 
 cmd_image() {
@@ -244,14 +253,56 @@ cmd_install() {
 }
 
 # ---- run ---------------------------------------------------------------------------------------------
+# The levers of the patch: name, ds41.conf switch, what it does. `./ds41 levers` prints them.
+LEVERS=(
+  "wide-prompt-passes DS41_WIDE_PASSES     long prompts in 8,192-token passes (prefill)"
+  "expert-repack      DS41_EXPERT_REPACK   expert tiles in the kernels' layout (bit-identical)"
+  "multi-row-indexer  DS41_MR_INDEXER      one indexer launch for all rows of a draft check (bit-identical)"
+  "ss2-q6k-gemv       DS41_GEMV_SS2        faster dense kernel for 2-6 tokens (bit-identical)"
+  "steal-cap          DS41_STEAL_CAP_GIB   early layers may take at most N GiB of the late layers' slots"
+  "sampled-draft-cut  DS41_SAMPLED_CUT     at temperature > 0, check a draft only when it pays"
+)
+lever_on() {   # $1 = switch variable; DS41_LEVERS=off turns every lever off
+  [ "$DS41_LEVERS" = off ] && return 1
+  local v="${!1}"; [ -n "$v" ] && [ "$v" != 0 ] && [ "$v" != off ]
+}
 lever_env() {
-  if [ "$DS41_LEVERS" = off ]; then
-    printf '%s\n' DS41_EXPERT_REPACK=0 DS41_GEMV_SS2=0 DS41_MR_INDEXER=0
-  else
-    printf '%s\n' GUFO_WIDE_WHEN_IDLE=1 DS41_WIDE_BATCH=8192 DS41_WIDE_MIN=2049 GUFO_WIDE_KEEP=1 \
-      DS41_STEAL_CAP_GIB=3 "DS41_SAMPLED_CUT=$DS41_SAMPLED_CUT"
-  fi
+  # Levers that are on by default in the binary get an explicit 0/1; the others are set only when on.
+  local v
+  for v in DS41_EXPERT_REPACK DS41_MR_INDEXER DS41_GEMV_SS2; do
+    if lever_on "$v"; then printf '%s=1\n' "$v"; else printf '%s=0\n' "$v"; fi
+  done
+  lever_on DS41_WIDE_PASSES &&
+    printf '%s\n' GUFO_WIDE_WHEN_IDLE=1 DS41_WIDE_BATCH=8192 DS41_WIDE_MIN=2049 GUFO_WIDE_KEEP=1
+  lever_on DS41_STEAL_CAP_GIB && printf 'DS41_STEAL_CAP_GIB=%s\n' "$DS41_STEAL_CAP_GIB"
+  lever_on DS41_SAMPLED_CUT && printf '%s\n' DS41_SAMPLED_CUT=1
   local kv; for kv in $DS41_EXTRA_ENV; do printf '%s\n' "$kv"; done
+}
+lever_built() {   # $1 = lever name: in dist/gufo (a custom build can leave levers out)
+  local p="$DS41_ROOT/dist/gufo.patches"
+  [ ! -f "$p" ] || grep -q -- "-$1.patch\$" "$p"
+}
+levers_summary() {   # "6/6 on" or "4/6 on"
+  local l n=0 on=0
+  for l in "${LEVERS[@]}"; do
+    set -- $l; n=$((n + 1)); lever_on "$2" && lever_built "$1" && on=$((on + 1))
+  done
+  echo "$on/$n on"
+}
+cmd_levers() {
+  local l state built
+  say "lever               switch                 state  in binary  what it does"
+  for l in "${LEVERS[@]}"; do
+    set -- $l; local name=$1 var=$2; shift 2
+    if lever_on "$var"; then state=on; else state=off; fi
+    if lever_built "$name"; then built=yes; else built=no; state=off; fi
+    printf '%-19s %-22s %-6s %-10s %s\n' "$name" "$var=${!var}" "$state" "$built" "$*"
+  done
+  say ""
+  say "Turn one off in $DS41_CONF (e.g. DS41_MR_INDEXER=0), then ./ds41 stop && ./ds41 start."
+  say "DS41_LEVERS=off turns them all off (stock gufo 0.43.0 behaviour). Details: docs/HOW-IT-WORKS.md"
+  [ "$DS41_LEVERS" = off ] && say "DS41_LEVERS=off is set: every lever is off."
+  return 0
 }
 
 container_args() {   # shared by serve and bench
@@ -290,7 +341,7 @@ run_server() {   # $1 = -d (background) or -i (foreground)
   preflight_run
   local ca=() sf=()
   mapfile -d '' ca < <(container_args); mapfile -d '' sf < <(serve_flags)
-  say "expert cache $(cache_gib) GiB · DSpark $DS41_DSPARK · vision $DS41_VISION · levers $DS41_LEVERS · http://$DS41_HOST:$DS41_PORT/v1"
+  say "expert cache $(cache_gib) GiB · DSpark $DS41_DSPARK · vision $DS41_VISION · levers $(levers_summary) · http://$DS41_HOST:$DS41_PORT/v1"
   if [ "$1" = -d ]; then
     E run -d --name "$DS41_CONTAINER" --restart unless-stopped "${ca[@]}" -p "$DS41_HOST:$DS41_PORT:8000" \
       "$DS41_IMAGE" "${sf[@]}" >/dev/null
@@ -323,7 +374,7 @@ cmd_config() {
   say "image            $DS41_IMAGE (base $GUFO_BASE_IMAGE)"
   say "expert cache     $(cache_gib) GiB ($DS41_EXPERT_CACHE_GIB; floor $DS41_RAM_FLOOR_GIB GiB)"
   say "endpoint         http://$DS41_HOST:$DS41_PORT/v1  model $DS41_MODEL_NAME"
-  say "DSpark $DS41_DSPARK · vision $DS41_VISION · context $DS41_CONTEXT · levers $DS41_LEVERS"
+  say "DSpark $DS41_DSPARK · vision $DS41_VISION · context $DS41_CONTEXT · levers $(levers_summary)"
   say "lever env:       $(lever_env | tr '\n' ' ')"
 }
 
@@ -338,7 +389,7 @@ cmd_bench() {   # gufo's own pp/tg bench (repeats one text: compute-bound, optim
   # shellcheck disable=SC2054  # -d takes a comma-separated list
   local b=(bench -m "/models/$SHARD1" --stream-experts --expert-cache-bytes "$((c * GIB))" -p 2048 -n 128 -d 0,8192,32768 -r 2)
   [ "$DS41_DSPARK" = 1 ] && b+=(--speculative dspark --dspark-model "/models/$DRAFTER")
-  say "gufo bench, expert cache ${c} GiB, DSpark $DS41_DSPARK, levers $DS41_LEVERS"
+  say "gufo bench, expert cache ${c} GiB, DSpark $DS41_DSPARK, levers $(levers_summary)"
   E run --rm "${ca[@]}" "$DS41_IMAGE" "${b[@]}" "$@"
 }
 
@@ -364,6 +415,7 @@ Commands:
   smoke               quick API test: text, tool call, image
   bench [gufo bench flags]  gufo's pp2048/tg128 bench (stop the server first)
   config              print the effective configuration
+  levers              list the patch's levers, their ds41.conf switches and whether each is on
   uninstall           remove the container and image (keeps the weights)
 EOF
 }
@@ -383,6 +435,7 @@ case "${1:-help}" in
   smoke) shift; cmd_smoke "$@" ;;
   bench) shift; cmd_bench "$@" ;;
   config) cmd_config ;;
+  levers) cmd_levers ;;
   uninstall) cmd_uninstall ;;
   help|-h|--help) usage ;;
   *) usage; exit 2 ;;

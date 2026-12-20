@@ -1,0 +1,186 @@
+ds41: steal cap
+
+The first half of the layers may hold at most DS41_STEAL_CAP_GIB GiB (3 in
+./ds41) of cache slots of the larger size classes the second half uses, so
+the early layers stop evicting the experts the late layers miss most. The
+startup seed is not capped. Off unless set. Changes what is cached, not what
+is computed.
+
+diff --git a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+index 1fcd6ba..d405b21 100644
+--- a/src/runtime/hip/expert_stream/store.cpp
++++ b/src/runtime/hip/expert_stream/store.cpp
+@@ -985,6 +985,18 @@ struct Store::Impl {
+    * 4-6% slower on DeepSeek V4.1 Flash at a 92 GiB cache). Set per
+    * prepare. */
+   bool class_bound = true;
++  /* DS41_STEAL_CAP_GIB (ds41-strix-halo eviction study): layers of the
++   * first half may hold at most this many bytes of slots larger than their
++   * own classes (the second half's classes). Off when unset. It bounds both
++   * free slots and evictions, under either class_bound rule; the seed is
++   * not capped (seeding). */
++  bool steal_on = false;
++  uint64_t steal_cap = 0;
++  uint32_t low_cls_max = 0;  // largest class of a first-half layer
++  uint64_t stolen = 0;       // such bytes now, rescanned per tick
++  uint64_t stolen_tick = ~0ull;
++  bool seeding = false;  // seed_cache's slot allocation
++  std::vector<VictimList> victims_capped;  // per class, classes <= low_cls_max
+   std::array<uint8_t*, kReadWorkers> read_buffers{};
+   std::unique_ptr<ReadPool> readers;
+   uint64_t cache_limit = 0;
+@@ -1225,9 +1237,11 @@ struct Store::Impl {
+    * next prompt read again (2-4K-token prompts after 128-token answers
+    * 8-9% slower on DeepSeek V4.1 Flash), and plain keep values kept most of
+    * them through decode (decode +2% instead of +7%). A batch's protected
+-   * hits are handled at pop time (the protection differs per prepare). */
+-  void rebuild_victims(uint32_t own) {
+-    VictimList& list = victims[own];
++   * hits are handled at pop time (the protection differs per prepare).
++   * ds41: `hi` below the top class (the steal cap) builds the capped
++   * list, without slots of classes above `hi`. */
++  void rebuild_victims(uint32_t own, uint32_t hi = ~0u) {
++    VictimList& list = hi == ~0u ? victims[own] : victims_capped[own];
+     list.class_bound = class_bound;
+     list.entries.clear();
+     list.next = 0;
+@@ -1239,7 +1253,8 @@ struct Store::Impl {
+       for (uint32_t i = 0; i < slots.size(); ++i) {
+         const Slot& s = slots[i];
+         if (s.layer == kNoSlot ||
+-            (larger ? s.size_class <= own : s.size_class != own))
++            (larger ? s.size_class <= own || s.size_class > hi
++                    : s.size_class != own))
+           continue;
+         const Entry& e = entry(s.layer, s.expert);
+         /* Decode weighs an expert held in a larger class's slot by the
+@@ -1269,6 +1284,27 @@ struct Store::Impl {
+     std::sort(list.entries.begin(), list.entries.end(), lower);
+   }
+ 
++  bool low_layer(uint32_t layer) const { return layer < n_layer / 2; }
++  bool stolen_slot(const Slot& s) const {
++    return s.layer != kNoSlot && low_layer(s.layer) &&
++           s.size_class > low_cls_max;
++  }
++  /* The highest class `layer` may take a slot of right now (the steal cap;
++   * the top class when it is off). */
++  uint32_t class_hi(uint32_t layer) {
++    const uint32_t top = static_cast<uint32_t>(free_slots.size()) - 1;
++    if (!steal_on || seeding || !low_layer(layer))
++      return top;
++    if (stolen_tick != tick) {
++      stolen = 0;
++      for (const Slot& s : slots)
++        if (stolen_slot(s))
++          stolen += class_bytes[s.size_class];
++      stolen_tick = tick;
++    }
++    return stolen >= steal_cap ? low_cls_max : top;
++  }
++
+   /* `hits` marks the experts of `layer` the current batch found resident:
+    * its weight table points at their slots and its kernels run after the
+    * admission copies, so they are never victims. (A miss admitted earlier
+@@ -1278,16 +1314,23 @@ struct Store::Impl {
+     const uint32_t own = layer_class[layer];
+     if (free_slots[own].empty() && grow_failure[own] != tick && !grow(own))
+       grow_failure[own] = tick;
++    const uint32_t hi = class_hi(layer);
+     // Once the cache stops growing, the smallest larger free slot serves.
+-    for (uint32_t c = own; c < free_slots.size(); ++c)
++    for (uint32_t c = own; c <= hi && c < free_slots.size(); ++c)
+       if (!free_slots[c].empty()) {
+         const uint32_t slot = free_slots[c].back();
+         free_slots[c].pop_back();
++        if (steal_on && low_layer(layer) && c > low_cls_max)
++          stolen += class_bytes[c];  // the caller places `layer` in it
+         return slot;
+       }
+     if (!allow_evict)
+       return kNoSlot;
+-    return take_spare_or_evict(layer, hits);
++    const uint32_t slot = take_spare_or_evict(layer, hits);
++    if (slot != kNoSlot && steal_on && low_layer(layer) &&
++        slots[slot].size_class > low_cls_max)
++      stolen += class_bytes[slots[slot].size_class];
++    return slot;
+   }
+ 
+   /* A slot for an expert of `layer` that may displace another: a spare
+@@ -1295,7 +1338,9 @@ struct Store::Impl {
+   uint32_t take_spare_or_evict(uint32_t layer,
+                                const std::vector<uint8_t>& hits) {
+     const uint32_t own = layer_class[layer];
+-    for (uint32_t c = own; c < spare_slots.size(); ++c)
++    const uint32_t hi = class_hi(layer);
++    const bool capped = hi + 1 < spare_slots.size();
++    for (uint32_t c = own; c <= hi && c < spare_slots.size(); ++c)
+       if (!spare_slots[c].empty()) {
+         const uint32_t slot = spare_slots[c].back();
+         spare_slots[c].pop_back();
+@@ -1303,11 +1348,11 @@ struct Store::Impl {
+       }
+     bool rebuilt = false;
+     for (;;) {
+-      VictimList& list = victims[own];
++      VictimList& list = capped ? victims_capped[own] : victims[own];
+       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
+                        list.class_bound != class_bound ||
+                        list.next >= list.entries.size())) {
+-        rebuild_victims(own);
++        rebuild_victims(own, capped ? hi : ~0u);
+         rebuilt = true;
+       }
+       while (list.next < list.entries.size()) {
+@@ -1315,10 +1360,12 @@ struct Store::Impl {
+         const uint32_t victim = v.slot;
+         const Slot& s = slots[victim];
+         if (s.layer != v.layer || s.expert != v.expert || s.size_class < own ||
+-            entry(s.layer, s.expert).last != v.last ||
++            s.size_class > hi || entry(s.layer, s.expert).last != v.last ||
+             (s.layer == layer && hits[s.expert]))
+           continue;  // freed, reoccupied, used since the build, or protected
+         // The incoming expert was just used (age 0), so it outranks any victim.
++        if (steal_on && stolen_slot(s))
++          stolen -= std::min(stolen, class_bytes[s.size_class]);
+         entry(s.layer, s.expert).slot = kNoSlot;
+         slots[victim].layer = slots[victim].expert = kNoSlot;
+         return victim;
+@@ -1617,6 +1664,20 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
+   store->ranges.resize(store->class_bytes.size());
+   store->spare_slots.resize(store->class_bytes.size());
+   store->victims.resize(store->class_bytes.size());
++  store->victims_capped.resize(store->class_bytes.size());
++  if (const char* cap = std::getenv("DS41_STEAL_CAP_GIB"); cap && *cap) {
++    store->steal_on = true;
++    store->steal_cap = static_cast<uint64_t>(std::max(0.0, std::atof(cap)) *
++                                             double(1ull << 30));
++    for (uint32_t layer = 0; layer < n_layer / 2; ++layer)
++      store->low_cls_max =
++          std::max(store->low_cls_max, store->layer_class[layer]);
++    gufo::server::Logger::LogFormatted(
++        gufo::server::LogLevel::kInfo, "expert-store",
++        "steal cap: first-half layers hold at most %.2f GiB of classes above "
++        "%u",
++        double(store->steal_cap) / double(1ull << 30), store->low_cls_max);
++  }
+   store->grow_failure.assign(store->class_bytes.size(), ~0ull);
+   bool ok = true;
+   for (uint32_t i = 0; i < kReadWorkers && ok; ++i)
+@@ -1901,6 +1962,7 @@ static bool seed_cache(Store::Impl* store) {
+   std::vector<std::vector<uint32_t>> by_layer(n_layer);
+   for (size_t i = 0; i < target; ++i)
+     by_layer[ranked[i].layer].push_back(ranked[i].expert);
++  store->seeding = true;  // ds41: the steal cap leaves the seed alone
+   for (uint32_t l = 0; l < n_layer; ++l)
+     for (uint32_t e : by_layer[l]) {
+       if (store->entry(l, e).slot != kNoSlot)
+@@ -1909,6 +1971,7 @@ static bool seed_cache(Store::Impl* store) {
+       if (slot_id != kNoSlot)
+         allocated.push_back({l, e, slot_id});
+     }
++  store->seeding = false;
+   const auto t_map = std::chrono::steady_clock::now();
+ 
+   std::vector<std::vector<std::pair<uint32_t, uint32_t>>> by_layer_alloc(

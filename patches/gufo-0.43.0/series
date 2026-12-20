@@ -1,0 +1,9 @@
+# Applied in this order to gufo v0.43.0 (b4ffa66). 0001 is required; any other
+# patch can be left out (DS41_SKIP_PATCHES), and the rest still applies.
+0001-common.patch
+0002-wide-prompt-passes.patch
+0003-expert-repack.patch
+0004-ss2-q6k-gemv.patch
+0005-multi-row-indexer.patch
+0006-steal-cap.patch
+0007-sampled-draft-cut.patch

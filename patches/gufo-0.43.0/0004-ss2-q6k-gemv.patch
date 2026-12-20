@@ -1,0 +1,276 @@
+ds41: ss2 Q6_K dense kernel
+
+A Q6_K matrix-vector kernel for 2-6 tokens at a time (draft checks) that
+splits each row over two lanes. Bit-identical. DS41_GEMV_SS2=0 turns it off.
+Default on.
+
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+index a13332a..57dab4a 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+@@ -12,6 +12,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ 
+ #include "ds41_gemv_tasks.hpp"
+ #include "ds41_v41.h"
+@@ -607,7 +608,230 @@ __global__ void __launch_bounds__(kWave* kWaves)
+   }
+ }
+ 
+-/* Slice results and per-tile counters of split_gemv_kernel: every launch
++/* Plain and paired Q6_K rows from 2 to 6 tokens (ds41, Q6_K bench
++ * "ss2"). split_gemv_kernel's work split, decode, FMA chains and reduction,
++ * so every row and token matches it bit for bit, but its weight loads touch
++ * 32 rows per instruction. Here the workgroup first copies block blk of its
++ * 32 rows into LDS with contiguous loads: 13 sixteen-byte chunks per row,
++ * consecutive lanes on consecutive chunks (2.3 rows per wave instruction),
++ * plus the row's FP16 d (wave 0, its own register). Rows sit 16-byte aligned
++ * at a 240-byte pitch, so the 16-byte LDS reads of 32 rows are conflict-free;
++ * double-buffered, one barrier per block, the next block's global loads
++ * issued after this block's LDS reads. Activations come in chunks of 8
++ * values for all tokens at once (one scalar-load batch, one wait per chunk);
++ * kPrefetchX loads the next chunk before this chunk's FMAs. */
++template<int S, int kCols, bool kPrefetchX>
++__global__ void __launch_bounds__(kWave* kWaves)
++    staged_q6k_gemv_kernel(const uint8_t* __restrict__ w,
++                           const float* __restrict__ x, uint64_t x_stride,
++                           float* __restrict__ y, uint32_t y_stride,
++                           uint32_t m, uint32_t k, uint32_t rows_per_x,
++                           const uint8_t* __restrict__ w2,
++                           float* __restrict__ y2, uint32_t m1, uint32_t n,
++                           float* __restrict__ part,
++                           uint32_t* __restrict__ counter) {
++  constexpr int P = 240;          // LDS row pitch
++  constexpr int kChunks = 13;     // 16-byte chunks per row (bytes 0 .. 207)
++  constexpr int XC = 8;           // activations per chunk
++  constexpr int kNC = XC / 4;     // float4 per chunk
++  constexpr int kNH = 32 / XC;    // chunks per task
++  __shared__ __attribute__((aligned(16))) uint8_t buf[2][kWave * P];
++  __shared__ float red[kWaves / 2][kCols][kWave];
++  const int tid = threadIdx.x;
++  const int lane = tid % kWave;
++  const int t = __builtin_amdgcn_readfirstlane(tid / kWave);
++  const uint32_t tile = blockIdx.x / S;
++  const uint32_t slice = blockIdx.x % S;
++  const uint32_t row0 = tile * kWave;
++  const uint32_t bpr = k / 256;
++  // m1 is a multiple of 32, so a workgroup's rows come from one matrix.
++  const bool second = row0 >= m1;
++  const uint8_t* wm = second ? w2 : w;
++  const uint32_t mr0 = second ? row0 - m1 : row0;
++  const uint32_t mlast = (second ? m - m1 : m1) - 1;  // last row of matrix
++  // rows_per_x is m or a multiple of 32, so a workgroup shares its x row.
++  const float* xr = x + (uint64_t)(row0 / rows_per_x) * k;
++  // loader: chunk tid and tid + 256 of the 32 x 13 grid; wave 0 the d's
++  const int c0 = tid, c1 = tid + kWave * kWaves;
++  const bool act1 = c1 < kWave * kChunks;
++  const bool isd = tid < kWave;
++  const uint8_t* src0 =
++      wm + (uint64_t)min(mr0 + c0 / kChunks, mlast) * bpr * 210 +
++      16 * (c0 % kChunks);
++  const uint8_t* src1 =
++      wm + (uint64_t)min(mr0 + (act1 ? c1 : 0) / kChunks, mlast) * bpr * 210 +
++      16 * ((act1 ? c1 : 0) % kChunks);
++  const uint8_t* srcd =
++      wm + (uint64_t)min(mr0 + (uint32_t)lane, mlast) * bpr * 210 + 208;
++  const int dst0 = (c0 / kChunks) * P + 16 * (c0 % kChunks);
++  const int dst1 = act1 ? (c1 / kChunks) * P + 16 * (c1 % kChunks) : 0;
++  const int dstd = lane * P + 208;
++  uint4 st0, st1;
++  uint32_t sd = 0;
++  auto load = [&](uint32_t blk) {
++    const uint64_t o = (uint64_t)blk * 210;
++    st0 = *reinterpret_cast<const uint4*>(src0 + o);
++    if (act1)
++      st1 = *reinterpret_cast<const uint4*>(src1 + o);
++    if (isd)
++      sd = *reinterpret_cast<const uint16_t*>(srcd + o);
++  };
++  auto store = [&](int b) {
++    *reinterpret_cast<uint4*>(&buf[b][dst0]) = st0;
++    if (act1)
++      *reinterpret_cast<uint4*>(&buf[b][dst1]) = st1;
++    if (isd)
++      *reinterpret_cast<uint16_t*>(&buf[b][dstd]) = (uint16_t)sd;
++  };
++  float acc[kCols] = {};
++  if (slice < bpr) {
++    load(slice);
++    store(0);
++  }
++  __syncthreads();
++  const int p = t >> 1, rr = t & 1, nn = p >> 1, hh = p & 1;
++  const int xoff = OffsetQ6K32(t);
++  int b = 0;
++  for (uint32_t blk = slice; blk < bpr; blk += S, b ^= 1) {
++    const uint8_t* blkp = &buf[b][lane * P];
++    RawQ6K32 raw;
++    raw.a = *reinterpret_cast<const uint4*>(blkp + 64 * nn + 16 * hh);
++    raw.b = *reinterpret_cast<const uint4*>(blkp + 64 * nn + 32 + 16 * hh);
++    raw.h = *reinterpret_cast<const uint4*>(blkp + 128 + 32 * nn + 16 * hh);
++    raw.d = Half(blkp + 208);
++    const auto* sc = reinterpret_cast<const std::int8_t*>(blkp + 192) + 8 * nn +
++                     hh + 4 * rr;
++    raw.s0 = sc[0];
++    raw.s1 = sc[2];
++    const bool more = blk + S < bpr;
++    if (more)
++      load(blk + S);
++    float wv[32];
++    DecodeQ6K32(raw, t, wv);
++    const float* xb = xr + blk * 256 + xoff;
++    // chunk h covers wv[XC h .. +XC): activations xb[XC h] (first 16) or
++    // xb[32 + XC h - 16] (second 16)
++    auto xaddr = [&](int h) { return XC * h < 16 ? XC * h : 16 + XC * h; };
++    float4 xs[2][kCols][kNC];
++    auto xload = [&](int h, int slot) {
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        if (kCols == 1 || c < (int)n)
++#pragma unroll
++          for (int j = 0; j < kNC; ++j)
++            xs[slot][c][j] = *reinterpret_cast<const float4*>(
++                xb + c * x_stride + xaddr(h) + 4 * j);
++    };
++    if constexpr (kPrefetchX)
++      xload(0, 0);
++#pragma unroll
++    for (int h = 0; h < kNH; ++h) {
++      const int slot = kPrefetchX ? (h & 1) : 0;
++      if constexpr (kPrefetchX) {
++        if (h + 1 < kNH)
++          xload(h + 1, slot ^ 1);
++      } else {
++        xload(h, 0);
++      }
++#pragma unroll
++      for (int c = 0; c < kCols; ++c) {
++        if (kCols > 1 && c >= (int)n)
++          continue;
++#pragma unroll
++        for (int j = 0; j < kNC; ++j) {
++          const float4 f = xs[slot][c][j];
++          const int i = XC * h + 4 * j;
++          acc[c] = __builtin_fmaf(wv[i], f.x, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 1], f.y, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 2], f.z, acc[c]);
++          acc[c] = __builtin_fmaf(wv[i + 3], f.w, acc[c]);
++        }
++      }
++    }
++    if (more)
++      store(b ^ 1);
++    __syncthreads();
++  }
++  /* Xor tree over the tasks: partner offset 4, then 2, then 1. */
++#pragma unroll
++  for (int off = kWaves / 2; off > 0; off >>= 1) {
++    if (t >= off && t < 2 * off)
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        red[t - off][c][lane] = acc[c];
++    __syncthreads();
++    if (t < off)
++#pragma unroll
++      for (int c = 0; c < kCols; ++c)
++        acc[c] += red[t][c][lane];
++    __syncthreads();
++  }
++  if (t != 0)
++    return;
++  const bool valid = row0 + lane < m;  // part rows are exactly m apart
++#pragma unroll
++  for (int c = 0; c < kCols; ++c)
++    if (c < (int)n && valid)
++      part[((uint64_t)slice * kCols + c) * m + row0 + lane] = acc[c];
++  __threadfence();
++  uint32_t done = 0;
++  if (lane == 0)
++    done = atomicAdd(&counter[tile], 1u);
++  if (__shfl(done, 0, kWave) != S - 1)
++    return;
++  __threadfence();
++  if (lane == 0)
++    counter[tile] = 0;  // ready for the next launch
++  if (!valid)
++    return;
++#pragma unroll
++  for (int c = 0; c < kCols; ++c) {
++    if (c >= (int)n)
++      break;
++    float total = 0.0f;
++#pragma unroll
++    for (int s = 0; s < S; ++s) {
++      const float v = __hip_atomic_load(
++          &part[((uint64_t)s * kCols + c) * m + row0 + lane], __ATOMIC_RELAXED,
++          __HIP_MEMORY_SCOPE_AGENT);
++      total = s ? total + v : v;
++    }
++    if (second)
++      y2[(uint64_t)c * (m - m1) + row0 + lane - m1] = total;
++    else
++      y[(uint64_t)c * y_stride + row0 + lane] = total;
++  }
++}
++
++/* Whether a plain or paired Q6_K launch of kCols tokens (2..6) takes
++ * staged_q6k_gemv_kernel, per a bench over the six V4.1 Q6_K shapes
++ * (ds41-strix-halo Q6_K bench; ms/cycle 23.8 -> 22.8
++ * for Q6_K): kCols 2 and 6 without the activation prefetch, kCols 4 with it.
++ * The lane/split layouts stay at 1 token, at kCols 8 and 16, for the 25600 x
++ * 6144 engram projection at kCols 2 (lane 2.7 % faster) and for grouped rows
++ * (wo_a, rows_per_x < m) at kCols 6 (split within 1 %). DS41_GEMV_SS2=0
++ * restores the lane/split dispatch for every launch. */
++bool staged_q6k(uint32_t m, uint32_t k, uint32_t rows_per_x, int cols) {
++  static const bool enabled = [] {
++    const char* v = std::getenv("DS41_GEMV_SS2");
++    return !(v && v[0] == '0' && v[1] == '\0');
++  }();
++  if (!enabled)
++    return false;
++  switch (cols) {
++    case 2:
++      return !(m == 25600 && k == 6144);
++    case 4:
++      return true;
++    case 6:
++      return rows_per_x >= m;
++    default:
++      return false;
++  }
++}
++
++/* Slice results and per-tile counters of split_gemv_kernel and
++ * staged_q6k_gemv_kernel: every launch
+  * runs on the null stream, so one buffer serves them in turn. 64 MiB holds
+  * the 129,280-row output head's 8 slices for 16 tokens (DSpark verification),
+  * which took 43-47% less time than the lane layout there. */
+@@ -653,6 +877,25 @@ void launch(const void* w, const void* w_up, float limit, const float* x,
+   constexpr uint32_t kRows = (kWave / Format<kType>::kTasks) * (kWaves / S);
+   const uint32_t blocks = (m + kRows - 1) / kRows;
+   const auto* w2 = static_cast<const uint8_t*>(second.w);
++  if constexpr (kType == 14 && kCols >= 2 && kCols <= 6) {
++    /* Plain and paired Q6_K rows from 2 to 6 tokens: the split layout staged
++     * through LDS where it measured faster (staged_q6k). */
++    if (!w_up && second.m1 % kWave == 0 &&
++        (rows_per_x == m || rows_per_x % kWave == 0) &&
++        (uint64_t)m * S * kCols <= kSplitPartFloats &&
++        staged_q6k(m, k, rows_per_x, kCols)) {
++      const SplitScratch& scratch = split_scratch();
++      if (scratch.part) {
++        const uint32_t grid = (m + kWave - 1) / kWave * S;
++        staged_q6k_gemv_kernel<S, kCols, kCols == 4>
++            <<<grid, kWave * kWaves>>>(
++                static_cast<const uint8_t*>(w), x, tokens.x_stride, y,
++                tokens.y_stride, m, k, rows_per_x, w2, second.y, second.m1,
++                tokens.n, scratch.part, scratch.counter);
++        return;
++      }
++    }
++  }
+   if constexpr ((kType == 13 || kType == 12 || kType == 8 || kType == 14) &&
+                 kCols > 1) {
+     /* Plain Q5_K and Q4_K rows from 2 tokens, plain and paired Q6_K/Q8_0 rows

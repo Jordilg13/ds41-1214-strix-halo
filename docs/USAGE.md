@@ -42,15 +42,18 @@ The server speaks the OpenAI API at `http://127.0.0.1:8000/v1`, model `deepseek-
 | `DS41_RAM_FLOOR_GIB` | `12` | RAM left for the OS at the worst moment. `8` on a headless box gives the cache 4 GiB more (~+5 % decode); raise it on a busy desktop |
 | `DS41_DSPARK` | `1` | `0` frees 4.7 GiB for the cache but decodes ~25 % slower on agent text |
 | `DS41_VISION` | `1` | `0` frees ~1 GiB |
-| `DS41_LEVERS` | `on` | `off` = stock gufo 0.43.0 behaviour with the same binary, for your own A/B |
-| `DS41_SAMPLED_CUT` | `1` | `0` = seed-reproducible sampling, ~4 % slower at T > 0 |
+| `DS41_LEVERS` | `on` | `off` = every lever off: stock gufo 0.43.0 behaviour with the same binary, for your own A/B |
+| `DS41_WIDE_PASSES` | `1` | lever: long prompts in 8,192-token passes; `0` halves prefill on long prompts |
+| `DS41_EXPERT_REPACK` / `DS41_MR_INDEXER` / `DS41_GEMV_SS2` | `1` | the three bit-identical levers |
+| `DS41_STEAL_CAP_GIB` | `3` | lever: steal cap in GiB; `0` = off |
+| `DS41_SAMPLED_CUT` | `1` | lever: `0` = seed-reproducible sampling, ~4 % slower at T > 0 |
 | `DS41_CONTEXT` | `262144` | tokens per request |
 | `DS41_PROMPT_RAM_GIB` / `DS41_PROMPT_DISK_GIB` | `1` / `16` | prompt-cache budgets |
 | `DS41_EXTRA_ENV` / `DS41_EXTRA_ARGS` | empty | extra server environment / `gufo serve llm` flags |
 
-The individual levers (`DS41_EXPERT_REPACK`, `DS41_MR_INDEXER`, `DS41_GEMV_SS2`, `DS41_STEAL_CAP_GIB`) can be
-set through `DS41_EXTRA_ENV`, e.g. `DS41_EXTRA_ENV="DS41_MR_INDEXER=0"`. See
-[HOW-IT-WORKS.md](HOW-IT-WORKS.md#what-this-patch-adds).
+`./ds41 levers` shows every lever, its switch and whether it is on. Restart after a change
+(`./ds41 stop && ./ds41 start`). What each lever does: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#what-this-patch-adds);
+leaving one out of the binary: [PATCH.md](PATCH.md#turning-levers-on-and-off).
 
 ## Troubleshooting
 

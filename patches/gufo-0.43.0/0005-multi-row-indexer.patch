@@ -1,0 +1,349 @@
+ds41: multi-row attention indexer
+
+The indexer scores all rows of a small batch (a draft check) in one launch
+per 64-key tile, loading and decoding each FP4 key tile once instead of once
+per row. Bit-identical. DS41_MR_INDEXER=0 restores gufo's per-row launches.
+Default on.
+
+diff --git a/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
+index 64281d3..6f9d86f 100644
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
+@@ -9,6 +9,7 @@
+ #include <array>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <type_traits>
+ #include <utility>
+ 
+@@ -1922,6 +1923,189 @@ __global__ __launch_bounds__(256) void indexer_score_small_kernel(
+     score[token * score_stride + dest] = acc;
+ }
+ 
++/* Multi-row indexer (DS41_MR_INDEXER): indexer_score_small_kernel for all
++ * n <= kScoreSmallTokens rows of a batch in one block per 64-key tile. The FP4
++ * key tile is loaded and decoded once; then each row in turn runs the small
++ * kernel's per-thread code (same expressions, same order) over the same
++ * staged values. Keys past a row's own length are staged (a later row needs
++ * them) but never stored for it, so every stored score is bit-identical to
++ * the per-row launch. kScalarQ: each wave reads its group's queries, uniform
++ * across the wave, with scalar loads instead of staging them in LDS (the LDS
++ * then holds only the keys). Compact: the tiles walk the union of the rows'
++ * candidate blocks (union_candidate_blocks_kernel), and a row stores only the
++ * keys of its own candidate blocks. Grid ceil(len(last row) / 64), or the
++ * union's capacity / 8 entries. */
++constexpr uint32_t kUnionShift = 28, kUnionEnd = 0xffffffffu;
++template<bool Compact, bool kScalarQ>
++__global__ __launch_bounds__(256) void indexer_score_rows_kernel(
++    const float* __restrict__ q, ds41_fp4_rows keys,
++    const float* __restrict__ w, float w_scale, float* __restrict__ score,
++    uint64_t score_stride, uint32_t pos0, uint32_t ratio, uint32_t n,
++    const uint32_t* __restrict__ entries) {
++  constexpr uint32_t DIM = 128, D4 = DIM / 4, PITCH4 = D4 + 1,
++                     GROUPS = 256 / kScoreKeys, HG = kScoreHeads / GROUPS,
++                     ENTRIES = kScoreKeys / 8;
++  const uint32_t len_max = comp_len(pos0 + n - 1, ratio);
++  const uint32_t key0 = blockIdx.x * kScoreKeys;
++  __shared__ float4 sk[kScoreKeys * PITCH4];
++  __shared__ float4 sq[kScalarQ ? 1 : kScoreHeads * D4];
++  __shared__ float sw[kScoreHeads];
++  __shared__ float part[GROUPS][kScoreKeys];
++  __shared__ uint32_t se[ENTRIES];
++  uint32_t row_mask = (1u << n) - 1u;
++  if constexpr (Compact) {
++    if (threadIdx.x < ENTRIES)
++      se[threadIdx.x] = entries[(uint64_t)blockIdx.x * ENTRIES + threadIdx.x];
++    __syncthreads();
++    if (se[0] == kUnionEnd)
++      return;
++    row_mask = 0u;
++#pragma unroll
++    for (uint32_t e = 0; e < ENTRIES; e++)
++      row_mask |= se[e] == kUnionEnd ? 0u : se[e] >> kUnionShift;
++  } else if (key0 >= len_max) {
++    return;
++  }
++  /* The key of tile slot r (>= len_max when the slot is empty). */
++  const auto source_key = [&](uint32_t r) -> uint32_t {
++    if constexpr (Compact) {
++      const uint32_t e = se[r / 8];
++      return e == kUnionEnd ? 0xffffffffu
++                            : (e & ((1u << kUnionShift) - 1u)) * 8u + r % 8u;
++    }
++    return key0 + r;
++  };
++  const auto member = [&](uint32_t r, uint32_t t) -> bool {
++    if constexpr (Compact)
++      return se[r / 8] != kUnionEnd && ((se[r / 8] >> (kUnionShift + t)) & 1u);
++    return true;
++  };
++  for (uint32_t i = threadIdx.x; i < kScoreKeys * D4; i += 256) {
++    const uint32_t r = i / D4;
++    const uint32_t src = source_key(r);
++    sk[r * PITCH4 + i % D4] =
++        src < len_max ? ik_load4(keys, src, (i % D4) * 4, DIM)
++                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++  }
++  const uint32_t key = threadIdx.x % kScoreKeys;
++  const uint32_t group = threadIdx.x / kScoreKeys;
++  for (uint32_t token = 0; token < n; token++) {
++    const uint32_t len = comp_len(pos0 + token, ratio);
++    /* Both conditions are uniform over the block. */
++    if (!((row_mask >> token) & 1u) || (!Compact && key0 >= len))
++      continue;
++    if constexpr (!kScalarQ) {
++      const float4* qt = reinterpret_cast<const float4*>(
++          q + (uint64_t)token * kScoreHeads * DIM);
++      for (uint32_t i = threadIdx.x; i < kScoreHeads * D4; i += 256)
++        sq[i] = qt[i];
++    }
++    if (threadIdx.x < kScoreHeads)
++      sw[threadIdx.x] =
++          w[(uint64_t)token * kScoreHeads + threadIdx.x] * w_scale;
++    __syncthreads();
++    float dot[HG] = {};
++    if constexpr (kScalarQ) {
++      const uint32_t g = __builtin_amdgcn_readfirstlane(group);
++      const float4* qg = reinterpret_cast<const float4*>(
++          q + ((uint64_t)token * kScoreHeads + g * HG) * DIM);
++#pragma unroll 4
++      for (uint32_t d4 = 0; d4 < D4; d4++) {
++        const float4 kv = sk[key * PITCH4 + d4];
++#pragma unroll
++        for (uint32_t h = 0; h < HG; h++) {
++          const float4 qv = qg[h * D4 + d4];
++          dot[h] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
++        }
++      }
++    } else {
++#pragma unroll 4
++      for (uint32_t d4 = 0; d4 < D4; d4++) {
++        const float4 kv = sk[key * PITCH4 + d4];
++#pragma unroll
++        for (uint32_t h = 0; h < HG; h++) {
++          const float4 qv = sq[(group * HG + h) * D4 + d4];
++          dot[h] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
++        }
++      }
++    }
++    float acc = 0.0f;
++#pragma unroll
++    for (uint32_t h = 0; h < HG; h++)
++      acc += fmaxf(dot[h], 0.0f) * sw[group * HG + h];
++    part[group][key] = acc;
++    __syncthreads();
++    if (group == 0) {
++      const uint32_t dest = source_key(key);
++      if (dest < len && member(key, token)) {
++#pragma unroll
++        for (uint32_t g = 1; g < GROUPS; g++)
++          acc += part[g][key];
++        score[token * score_stride + dest] = acc;
++      }
++    }
++    /* sq, sw and part are rewritten by the next row only after its first
++     * barrier or after every thread passed this row's second one. */
++  }
++}
++
++/* The union of the n rows' candidate block masks (as compact_candidate_
++ * blocks_kernel reads them) in ascending block order: entry = block |
++ * (rows whose mask has it) << kUnionShift, then kUnionEnd up to `cap`
++ * entries. Each row's mask holds at most its candidate_stride blocks (the
++ * candidate mask sets exactly min(topk_blocks, blocks) of them), so a row's
++ * blocks here are exactly its compacted candidate list. (Grouping the entries
++ * by row set, so a tile scores only the rows it needs, measured no faster:
++ * the tile count, not the rows per tile, sets this kernel's time.) One block
++ * of blockDim.x <= 1024. */
++__global__ void union_candidate_blocks_kernel(const uint32_t* mask,
++                                              uint64_t mask_stride,
++                                              uint32_t* out, uint32_t cap,
++                                              uint32_t pos0, uint32_t ratio,
++                                              uint32_t n) {
++  const auto words_of = [&](uint32_t t) {
++    return ((comp_len(pos0 + t, ratio) + 7) / 8 + 31) / 32;
++  };
++  const uint32_t words = words_of(n - 1);
++  const uint32_t per = (words + blockDim.x - 1) / blockDim.x;
++  const uint32_t begin = min(words, threadIdx.x * per),
++                 end = min(words, begin + per);
++  const auto word = [&](uint32_t t, uint32_t i) -> uint32_t {
++    return t < n && i < words_of(t) ? mask[(uint64_t)t * mask_stride + i]
++                                    : 0u;
++  };
++  uint32_t count = 0;
++  for (uint32_t i = begin; i < end; i++) {
++    uint32_t any = 0u;
++#pragma unroll
++    for (uint32_t t = 0; t < kScoreSmallTokens; t++)
++      any |= word(t, i);
++    count += __popc(any);
++  }
++  uint32_t total = 0;
++  uint32_t at = block_exclusive_scan(count, &total);
++  for (uint32_t i = begin; i < end; i++) {
++    uint32_t w[kScoreSmallTokens];
++    uint32_t any = 0u;
++#pragma unroll
++    for (uint32_t t = 0; t < kScoreSmallTokens; t++)
++      any |= w[t] = word(t, i);
++    while (any) {
++      const uint32_t bit = __ffs(any) - 1;
++      uint32_t rows = 0u;
++#pragma unroll
++      for (uint32_t t = 0; t < kScoreSmallTokens; t++)
++        rows |= ((w[t] >> bit) & 1u) << t;
++      if (at < cap)
++        out[at] = (i * 32 + bit) | rows << kUnionShift;
++      ++at;
++      any &= any - 1;
++    }
++  }
++  for (uint32_t j = total + threadIdx.x; j < cap; j += blockDim.x)
++    out[j] = kUnionEnd;
++}
++
+ /* The same scores on the matrix cores, after the V4 engine's
+  * indexer_scores_wmma128_kernel: a block covers 16 tokens and
+  * kScoreWmmaRows compressed rows. Each wave keeps its 16 rows in registers
+@@ -4377,16 +4561,53 @@ extern "C" int ds41_v41_compress_pool(const float* kv, const float* score,
+   return launch_ok("compressor pool");
+ }
+ 
+-extern "C" int ds41_v41_indexer_score(const float* q, ds41_fp4_rows keys,
+-                                      const float* w, float w_scale,
+-                                      float* score, uint64_t score_stride,
+-                                      uint32_t pos0, uint32_t n, uint32_t ratio,
+-                                      uint32_t heads, uint32_t head_dim) {
++/* DS41_MR_INDEXER selects indexer_score_rows_kernel for the small-batch
++ * indexer scores. Unset or 1 (default): kMrIndexerDefault. 0: the per-row
++ * launches of gufo 0.43.0. Other values (bits): 0-1 the variant (1 queries in
++ * LDS, 2 queries by scalar loads), 2 also single rows. */
++constexpr int kMrIndexerLds = 1, kMrIndexerScalar = 2, kMrIndexerSingle = 4;
++constexpr int kMrIndexerDefault = kMrIndexerScalar | kMrIndexerSingle;
++static int mr_indexer_mode() {
++  static const int mode = [] {
++    const char* v = std::getenv("DS41_MR_INDEXER");
++    const int m = v && *v ? std::atoi(v) : 1;
++    const int r = m == 1 ? kMrIndexerDefault : (m > 1 && m < 8 ? m : 0);
++    if (r)
++      fprintf(stderr, "ds41: multi-row indexer scores, mode %d\n", r);
++    return r;
++  }();
++  return mode;
++}
++/* The rows kernel's variant for an n-row launch under `mode`, or 0. */
++static int mr_indexer_variant(int mode, uint32_t n) {
++  if (!(mode & 3) || n == 0 || n > kScoreSmallTokens ||
++      (n == 1 && !(mode & kMrIndexerSingle)))
++    return 0;
++  return mode & 3;
++}
++
++static int indexer_score_impl(const float* q, ds41_fp4_rows keys, const float* w,
++                       float w_scale, float* score, uint64_t score_stride,
++                       uint32_t pos0, uint32_t n, uint32_t ratio,
++                       uint32_t heads, uint32_t head_dim, int mr_mode) {
+   if (heads > 64)
+     return 1;
+   const uint32_t len = max_comp_len(pos0, n, ratio);
+   if (len == 0)
+     return 0;
++  const int mr = head_dim == 128 && heads == kScoreHeads
++                     ? mr_indexer_variant(mr_mode, n)
++                     : 0;
++  if (mr) {
++    const dim3 grid((len + kScoreKeys - 1) / kScoreKeys);
++    if (mr == kMrIndexerScalar)
++      indexer_score_rows_kernel<false, true><<<grid, 256>>>(
++          q, keys, w, w_scale, score, score_stride, pos0, ratio, n, nullptr);
++    else
++      indexer_score_rows_kernel<false, false><<<grid, 256>>>(
++          q, keys, w, w_scale, score, score_stride, pos0, ratio, n, nullptr);
++    return launch_ok("indexer score rows");
++  }
+   if (head_dim == 128 && heads == kScoreHeads && n <= kScoreSmallTokens) {
+     indexer_score_small_kernel<false>
+         <<<dim3((len + kScoreKeys - 1) / kScoreKeys, n), 256>>>(
+@@ -4407,6 +4628,56 @@ extern "C" int ds41_v41_indexer_score(const float* q, ds41_fp4_rows keys,
+   return launch_ok("indexer score");
+ }
+ 
++static int indexer_score_candidates_impl(
++    const float* q, ds41_fp4_rows keys, const float* w, float w_scale,
++    float* score, uint64_t score_stride, const uint32_t* mask,
++    uint64_t mask_stride, uint32_t* candidates, uint32_t candidate_stride,
++    uint32_t pos0, uint32_t n, uint32_t ratio, int mr_mode) {
++  if (n == 0 || n > kScoreSmallTokens || candidate_stride == 0)
++    return 1;
++  const uint32_t len = max_comp_len(pos0, n, ratio);
++  const int mr = mr_indexer_variant(mr_mode, n);
++  if (mr) {
++    /* The union of the rows' candidate blocks, in the candidate scratch
++     * (n * candidate_stride entries, as the per-row lists take). */
++    const uint32_t cap = n * candidate_stride;
++    union_candidate_blocks_kernel<<<1, 1024>>>(mask, mask_stride, candidates,
++                                               cap, pos0, ratio, n);
++    clear_index_scores_kernel<<<dim3(blocks_for(len), n), kThreads>>>(
++        score, score_stride, pos0, ratio);
++    const dim3 grid((cap + kScoreKeys / 8 - 1) / (kScoreKeys / 8));
++    if (mr == kMrIndexerScalar)
++      indexer_score_rows_kernel<true, true><<<grid, 256>>>(
++          q, keys, w, w_scale, score, score_stride, pos0, ratio, n,
++          candidates);
++    else
++      indexer_score_rows_kernel<true, false><<<grid, 256>>>(
++          q, keys, w, w_scale, score, score_stride, pos0, ratio, n,
++          candidates);
++    return launch_ok("candidate indexer score rows");
++  }
++  compact_candidate_blocks_kernel<<<n, 256>>>(mask, mask_stride, candidates,
++                                              candidate_stride, pos0, ratio);
++  clear_index_scores_kernel<<<dim3(blocks_for(len), n), kThreads>>>(
++      score, score_stride, pos0, ratio);
++  indexer_score_small_kernel<true>
++      <<<dim3((min((len + 7) / 8, candidate_stride) * 8 + kScoreKeys - 1) /
++                  kScoreKeys,
++              n),
++         256>>>(q, keys, w, w_scale, score, score_stride, pos0, ratio,
++                candidates, candidate_stride);
++  return launch_ok("candidate indexer score");
++}
++
++extern "C" int ds41_v41_indexer_score(const float* q, ds41_fp4_rows keys,
++                                      const float* w, float w_scale,
++                                      float* score, uint64_t score_stride,
++                                      uint32_t pos0, uint32_t n, uint32_t ratio,
++                                      uint32_t heads, uint32_t head_dim) {
++  return indexer_score_impl(q, keys, w, w_scale, score, score_stride, pos0, n,
++                            ratio, heads, head_dim, mr_indexer_mode());
++}
++
+ extern "C" int ds41_v41_indexer_score_masked(
+     const float* q, ds41_fp4_rows keys, const float* w, float w_scale,
+     float* score, uint64_t score_stride, const uint32_t* mask,
+@@ -4436,20 +4707,9 @@ extern "C" int ds41_v41_indexer_score_candidates(
+     float* score, uint64_t score_stride, const uint32_t* mask,
+     uint64_t mask_stride, uint32_t* candidates, uint32_t candidate_stride,
+     uint32_t pos0, uint32_t n, uint32_t ratio) {
+-  if (n == 0 || n > kScoreSmallTokens || candidate_stride == 0)
+-    return 1;
+-  const uint32_t len = max_comp_len(pos0, n, ratio);
+-  compact_candidate_blocks_kernel<<<n, 256>>>(mask, mask_stride, candidates,
+-                                              candidate_stride, pos0, ratio);
+-  clear_index_scores_kernel<<<dim3(blocks_for(len), n), kThreads>>>(
+-      score, score_stride, pos0, ratio);
+-  indexer_score_small_kernel<true>
+-      <<<dim3((min((len + 7) / 8, candidate_stride) * 8 + kScoreKeys - 1) /
+-                  kScoreKeys,
+-              n),
+-         256>>>(q, keys, w, w_scale, score, score_stride, pos0, ratio,
+-                candidates, candidate_stride);
+-  return launch_ok("candidate indexer score");
++  return indexer_score_candidates_impl(
++      q, keys, w, w_scale, score, score_stride, mask, mask_stride, candidates,
++      candidate_stride, pos0, n, ratio, mr_indexer_mode());
+ }
+ 
+ extern "C" int ds41_v41_topk(const float* score, uint64_t score_stride,

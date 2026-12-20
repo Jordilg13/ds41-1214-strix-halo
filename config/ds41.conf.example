@@ -12,7 +12,13 @@ DS41_PROMPT_DISK_GIB=16           # [16]
 DS41_CONTEXT=262144               # [262144]
 DS41_DSPARK=1                     # [1] DSpark speculative decoding (lossless); 0 frees ~4.7 GiB for the cache
 DS41_VISION=1                     # [1] image input; 0 frees ~1 GiB
-DS41_LEVERS=on                    # [on] off = stock gufo 0.43.0 behaviour with the same binary (A/B)
-DS41_SAMPLED_CUT=1                # [1] 0 = seed-reproducible sampled decoding (gufo fixed draft cut)
+DS41_LEVERS=on                    # [on] off = every lever below off: stock gufo 0.43.0 behaviour (A/B)
+# The patch's levers, one switch each (./ds41 levers lists them; docs/PATCH.md):
+DS41_WIDE_PASSES=1                # [1] long prompts in 8,192-token passes (prefill x2)
+DS41_EXPERT_REPACK=1              # [1] expert tiles in the kernels' layout (bit-identical)
+DS41_MR_INDEXER=1                 # [1] one indexer launch for all rows of a draft check (bit-identical)
+DS41_GEMV_SS2=1                   # [1] faster dense kernel for 2-6 tokens (bit-identical)
+DS41_STEAL_CAP_GIB=3              # [3] steal cap in GiB; 0 = off
+DS41_SAMPLED_CUT=1                # [1] 0 = seed-reproducible sampled decoding (gufo's fixed draft cut)
 #DS41_ENGINE=docker               # docker | podman
 #DS41_EXTRA_ARGS=""               # extra `gufo serve llm` flags

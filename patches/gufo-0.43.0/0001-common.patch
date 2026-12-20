@@ -1,0 +1,121 @@
+ds41: common part (required by the others)
+
+Store tuning overrides read at startup (DS41_DEMAND_ROWS, DS41_PREFETCH_ROWS,
+DS41_HALF_LIFE, DS41_SWEEP_TOKENS, DS41_RECENT_ROWS; unset = gufo's values,
+and ./ds41 leaves them unset), a startup line with the store policy in use,
+and an "expert io interval" log line with the readers' read and upload time
+per token. No change to what the engine computes.
+
+diff --git a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+index 52e50e8..e057951 100644
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp
+@@ -190,6 +190,24 @@ ds41_expert_store* ds41_expert_store_create(const ds41_model* model,
+   policy.ranking_source = source;
+   if (const char* path = std::getenv("DS41_EXPERT_TRACE"); path && *path)
+     policy.trace_path = path;
++  /* ds41: store policy overrides (unset = gufo defaults). */
++  const auto env_num = [](const char* name, double fallback) {
++    const char* v = std::getenv(name);
++    return v && *v ? std::strtod(v, nullptr) : fallback;
++  };
++  policy.demand_stage_rows =
++      (uint32_t)env_num("DS41_DEMAND_ROWS", policy.demand_stage_rows);
++  policy.prefetch_stage_rows =
++      (uint32_t)env_num("DS41_PREFETCH_ROWS", policy.prefetch_stage_rows);
++  policy.use_half_life = env_num("DS41_HALF_LIFE", policy.use_half_life);
++  policy.sweep_tokens =
++      (uint32_t)env_num("DS41_SWEEP_TOKENS", policy.sweep_tokens);
++  policy.recent_rows = (uint32_t)env_num("DS41_RECENT_ROWS", policy.recent_rows);
++  fprintf(stderr,
++          "ds41: store policy demand_rows=%u prefetch_rows=%u "
++          "half_life=%.0f sweep_tokens=%u recent_rows=%u\n",
++          policy.demand_stage_rows, policy.prefetch_stage_rows,
++          policy.use_half_life, policy.sweep_tokens, policy.recent_rows);
+   policy.log_tag = "ds41";
+   owner->store = gufo::expert_stream::Store::Create(layout, policy);
+   if (!owner->store)
+diff --git a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+index b747490..1d57f6d 100644
+--- a/src/runtime/hip/expert_stream/store.cpp
++++ b/src/runtime/hip/expert_stream/store.cpp
+@@ -644,6 +644,15 @@ public:
+   }
+ 
+   uint64_t direct_reads() const { return direct_reads_.load(); }
++  /* ds41 instrumentation: worker time in reads and in uploads (summed
++   * over workers), bytes and tasks, since the last call. */
++  void TakeIo(uint64_t* read_ns, uint64_t* upload_ns, uint64_t* bytes,
++              uint64_t* tasks) {
++    *read_ns = io_read_ns_.exchange(0);
++    *upload_ns = io_upload_ns_.exchange(0);
++    *bytes = io_bytes_.exchange(0);
++    *tasks = io_tasks_.exchange(0);
++  }
+   uint64_t buffered_reads() const { return buffered_reads_.load(); }
+ 
+ private:
+@@ -673,6 +682,7 @@ private:
+     auto* buffer = reinterpret_cast<uint8_t*>((raw + kDirectAlign - 1) /
+                                               kDirectAlign * kDirectAlign);
+     uint64_t skip = 0;
++    const auto t_read = std::chrono::steady_clock::now();
+     const bool direct =
+         read_direct(task.direct, buffer, task.bytes, task.offset, &skip);
+     if (direct)
+@@ -683,6 +693,12 @@ private:
+     }
+     if (!direct && !read_all(task.file, buffer, task.bytes, task.offset))
+       return false;
++    const auto t_upload = std::chrono::steady_clock::now();
++    io_read_ns_ += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(t_upload - t_read)
++            .count());
++    io_bytes_ += task.bytes;
++    ++io_tasks_;
+     {
+       // Device work of this thread's own: a remap barrier elsewhere waits
+       // for it and holds the next upload back (RemapBarrier).
+@@ -694,6 +710,10 @@ private:
+           hipEventSynchronize(events_[index]) != hipSuccess)
+         return false;
+     }
++    io_upload_ns_ += static_cast<uint64_t>(
++        std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - t_upload)
++            .count());
+     if (task.job_bytes)
+       task.job_bytes->fetch_add(task.bytes);
+     return true;
+@@ -777,6 +797,8 @@ private:
+   uint64_t wake_ = 0;
+   bool stopping_ = false;
+   std::atomic<uint64_t> direct_reads_{0}, buffered_reads_{0};
++  std::atomic<uint64_t> io_read_ns_{0}, io_upload_ns_{0}, io_bytes_{0},
++      io_tasks_{0};
+   std::atomic<uint64_t> orphaned_{0};
+ };
+ 
+@@ -2736,6 +2758,22 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+                : 0.0,
+         static_cast<double>(s.cache_bytes) / kGiB,
+         static_cast<unsigned long long>(tokens));
++    {
++      // ds41: the readers' worker time (reads, uploads) per token.
++      uint64_t rn = 0, un = 0, by = 0, tk = 0;
++      store->readers->TakeIo(&rn, &un, &by, &tk);
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kInfo, tag,
++          "expert io interval: %llu reads, %.2f MiB each, worker time "
++          "%.2f ms read + %.2f ms upload per token, %.2f GB/s per read, "
++          "%.2f GB/s upload",
++          static_cast<unsigned long long>(tk),
++          tk ? static_cast<double>(by) / tk / (1u << 20) : 0.0,
++          tokens ? static_cast<double>(rn) / tokens / 1e6 : 0.0,
++          tokens ? static_cast<double>(un) / tokens / 1e6 : 0.0,
++          rn ? static_cast<double>(by) / static_cast<double>(rn) : 0.0,
++          un ? static_cast<double>(by) / static_cast<double>(un) : 0.0);
++    }
+     store->logged_stats = s;
+     store->logged_tokens = store->stats.tokens;
+   }

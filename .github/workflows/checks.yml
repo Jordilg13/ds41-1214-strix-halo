@@ -15,7 +15,7 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile scripts/*.py evals/*.py
       - name: CLI runs
-        run: ./ds41 help >/dev/null
+        run: ./ds41 help >/dev/null && ./ds41 levers && DS41_LEVERS=off ./ds41 config
       - name: Pinned weights manifest
         run: |
           python3 - <<'PY'
@@ -27,9 +27,9 @@ jobs:
           PY
       - name: Docs links
         run: python3 scripts/check-docs.py
-      - name: Patch applies to the pinned gufo
+      - name: Patches apply to the pinned gufo, in every combination
         run: |
           source lib/defaults.sh
           git clone --quiet --depth 1 --branch "$GUFO_TAG" "$GUFO_GIT" /tmp/gufo
           test "$(git -C /tmp/gufo rev-parse HEAD)" = "$GUFO_COMMIT"
-          git -C /tmp/gufo apply --check --verbose patches/gufo-0.43.0-ds41.patch 2>&1 | tail -3
+          python3 scripts/patches.py check /tmp/gufo
