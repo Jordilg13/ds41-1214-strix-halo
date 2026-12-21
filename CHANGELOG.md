@@ -15,6 +15,8 @@ Versions are `<gufo version>-ds41.<n>`. Each entry says what to re-download when
   custom build (`<version>-custom`) instead of downloading the release binary.
 - `scripts/patches.py`: check every combination applies, and turn the series into git commits and back for
   editing. CI checks all 64 combinations.
+- Docs: performance on a second, faster SSD (WD_BLACK SN7100, TLC): ~36 tok/s decode and ~1,190 tok/s
+  prefill vs ~32 and ~900 on the QLC drive, plus what to expect from slower drives.
 
 ## v0.43.0-ds41.2 — 2026-12-20 (beta)
 

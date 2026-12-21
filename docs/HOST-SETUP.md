@@ -7,8 +7,10 @@
 - **AMD Ryzen AI Max+ 395 class APU (Strix Halo, Radeon 8060S, gfx1151) with 128 GB of RAM.** Smaller
   memory configurations cannot hold the dense weights plus a useful expert cache.
 - **An NVMe SSD with ~260 GB free.** Decoding reads missed experts from it, so its random-read speed
-  matters. The test machine's numbers come from a QLC drive (YMTC PC41Q, see [PERFORMANCE.md](PERFORMANCE.md)) that
-  throttles at ~78-80 °C; a PCIe 4.0 TLC drive with a heatsink should do at least as well.
+  matters. Measured on the test machine: a PCIe 4.0 QLC drive (YMTC PC41Q) gives ~32 tok/s decode and ~900
+  tok/s prefill, a PCIe 4.0 TLC drive (WD_BLACK SN7100) ~36 and ~1,190. Slower drives give less; see
+  [PERFORMANCE.md](PERFORMANCE.md#same-recipe-two-ssds). With two drives, put the weights on the faster one
+  (`DS41_MODELS_DIR`).
 - **Ideally headless,** or with little else running (see [Memory](#memory)).
 
 ## 2. BIOS

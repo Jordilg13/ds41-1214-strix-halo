@@ -9,12 +9,15 @@ sessions, so only runs made one after another are compared, in mirrored order.
 |---|---|
 | computer | Bosgame M5: Ryzen AI Max+ 395, 128 GB LPDDR5X, BIOS UMA 512 MB, GTT ~122 GiB |
 | OS | Ubuntu 26.04, Linux 7.0 |
-| SSD | YMTC PC41Q 2 TB (`PC41Q-2TB-B`, firmware YM11D343): QLC NAND, PCIe 4.0 x4 |
-| SSD role | the only drive: OS, weights and the disk prompt cache share it |
-| SSD speed | 3.2-4.3 GB/s on expert-sized reads, measured; the controller throttles at ~78-80 °C |
+| slow SSD | YMTC PC41Q 2 TB (`PC41Q-2TB-B`, firmware YM11D343): QLC NAND, PCIe 4.0 x4. OS, weights and the disk prompt cache share it |
+| slow SSD speed | 4 MiB random reads: 3.8 GB/s at QD1, 4.1 GB/s at QD8 (fio, direct I/O); the controller throttles at ~78-80 °C |
+| fast SSD | WD_BLACK SN7100 1 TB (firmware 7615M0WD): TLC NAND, PCIe 4.0 x4, no heatsink. Weights only, added 2026-12-20 |
+| fast SSD speed | 4 MiB random reads: 5.9 GB/s at QD1, 7.0 GB/s at QD8 (same fio run); 73 °C max after 5 min of reads |
 
-This is a slow drive for the job. Decode is the number most tied to it, because missed experts are read
-from it while generating; prompt speed and `gufo bench` depend on it less.
+The YMTC is a slow drive for the job. Decode and long prompts both read the experts the cache misses from
+the SSD, so the drive sets a large part of the speed; `gufo bench` depends on it less. Unless a section
+says otherwise, numbers below are on the slow SSD. [Same recipe, two SSDs](#same-recipe-two-ssds) compares
+them.
 
 ## A/B: this recipe vs stock gufo 0.43.0
 
@@ -45,6 +48,60 @@ resend the growing conversation plus the next message (14 to 3,668 new tokens, m
   a few hundred new tokens; see
   [HOW-IT-WORKS.md](HOW-IT-WORKS.md#why-prefill-doubles-but-time-to-first-token-improves-much-less).
 
+## Same recipe, two SSDs
+
+The v0.43.0-ds41.2 release binary with the same settings as the A/B above. Only the directory holding the
+weights changes (`DS41_MODELS_DIR`); the 7 files were copied to the SN7100 and checked by sha256. The disk
+prompt cache stays on the YMTC in both arms. Order: slow, fast, fast, 2026-12-20 evening.
+
+| weights on | decode tok/s | fresh 54.7K prompt | time to first token per turn | lowest free RAM | peak SSD temperature |
+|---|---:|---:|---:|---:|---|
+| slow SSD (YMTC, QLC) | 31.39 | 743 tok/s | 2.80 s | 14.4 GiB | 81 °C (YMTC controller) |
+| **fast SSD (SN7100, TLC)**, run 1 | **36.17** | **1,183 tok/s** | **1.80 s** | 14.4 GiB | 70 °C |
+| **fast SSD (SN7100, TLC)**, run 2 | **36.16** | **1,189 tok/s** | **1.79 s** | 14.3 GiB | 69 °C |
+
+- **Decode +15 %, fresh-prompt speed +59 %, time to first token −36 %** with the faster drive. Output:
+  36 of 36 responses identical in every run.
+- The model reads the same amount from the SSD in both arms (~24 MiB per checked row, 98.5 % cache hits):
+  the gain is read speed, not fewer reads.
+- The slow-SSD control came out below the A/B table above on prefill (743 vs 835-978 tok/s): its
+  controller reached 81 °C, its throttle range. With the weights moved off it, it stayed at ≤ 74 °C.
+- Not mirrored (a second slow-SSD run was skipped); the two fast runs agree to 0.03 %. The fast copies were
+  freshly written; TLC should keep its read speed as data ages, but that is not measured yet.
+
+`./ds41 bench` on the fast SSD (two runs each, mean; ~21 h after the slow-SSD rows below, so only a rough
+comparison):
+
+| test | slow SSD | fast SSD |
+|---|---:|---:|
+| pp2048 @ 8K context | 1,016 | 1,106 |
+| pp2048 @ 32K context | 1,044 | 1,088 |
+| tg128 @ 8K, plain | 20.8 | 21.0 |
+| tg128 @ 32K, plain | 21.0 | 21.1 |
+| tg128 @ 8K, DSpark | 80.0 | 82.6 |
+| tg128 @ 32K, DSpark | 81.2 | 82.9 |
+
+The bench repeats one text and is nearly compute-bound (see below), so the drive barely moves it; the
+replay is where the SSD shows.
+
+### What to expect with your drive
+
+Rule of thumb from the two drives: per generated token, about 20 ms is compute and the rest is waiting on
+the SSD, roughly 45 ms divided by the drive's GB/s on 4 MiB random reads. That predicts (estimate, not
+measured):
+
+| 4 MiB random-read speed (QD1) | typical drive | decode, agent replay |
+|---|---|---:|
+| ~6 GB/s | PCIe 4.0 TLC (measured: SN7100) | ~36 tok/s |
+| ~3.8 GB/s | PCIe 4.0 QLC (measured: YMTC PC41Q) | ~31 tok/s |
+| ~3 GB/s | PCIe 3.0 NVMe | ~28 tok/s |
+| ~2 GB/s | DRAM-less or throttling NVMe | ~24 tok/s |
+| ~0.5 GB/s | SATA SSD | ~9 tok/s |
+
+Prefill and time to first token fall faster than decode on a slow drive. QLC drives read settled data
+slower than freshly written data, and a hot controller throttles; measure yours with `fio` (4 MiB random
+reads, direct I/O, on a file of the weights) before comparing.
+
 ## gufo bench (public: `./ds41 bench`)
 
 The same release binary with the patch on and off (`DS41_LEVERS=off`), in the order on, off, off, on, right
@@ -74,8 +131,9 @@ without the drafter.
 
 ## What the speed depends on
 
-- **The SSD.** Decode reads the experts the cache misses (24 MiB per checked row in the A/B above), so a faster
-  drive helps decode most. Prefill and `gufo bench` depend on it less.
+- **The SSD.** Decode and long prompts read the experts the cache misses (24 MiB per checked row in the A/B
+  above). Moving the weights from a QLC to a TLC drive gave +15 % decode and +59 % prefill; see
+  [Same recipe, two SSDs](#same-recipe-two-ssds). `gufo bench` depends on it little.
 - **The expert-cache size.** `DS41_RAM_FLOOR_GIB=8` on a headless box gives the cache 4 GiB more, worth ~5 %
   decode in earlier measurements. A busy desktop at start leaves less.
 - **The text.** DSpark accepts more drafts on code and agent turns than on prose, so decode on chat text is
